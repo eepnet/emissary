@@ -21,7 +21,10 @@ use crate::{
     primitives::{Destination as Dest, DestinationId, Mapping},
     protocol::Protocol,
     runtime::Runtime,
-    sam::{parser::SessionKind, socket::SamSocket},
+    sam::{
+        parser::{SessionConfig, SessionKind},
+        socket::SamSocket,
+    },
 };
 
 use hashbrown::HashMap;
@@ -135,8 +138,9 @@ pub enum PendingSessionState<R: Runtime> {
 impl<R: Runtime> fmt::Debug for PendingSessionState<R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::AwaitingLeaseSet { .. } =>
-                f.debug_struct("PendingSessionState::AwaitingLeaseSet").finish_non_exhaustive(),
+            Self::AwaitingLeaseSet { .. } => {
+                f.debug_struct("PendingSessionState::AwaitingLeaseSet").finish_non_exhaustive()
+            }
             Self::AwaitingSession { stream_id } => f
                 .debug_struct("PendingSessionState::AwaitingSession")
                 .field("stream_id", &stream_id)
@@ -179,7 +183,7 @@ pub enum SamSessionKind {
     /// [`SamSession`] is configured to be a primary sessions, supporting multiple sub-sessions.
     Primary {
         /// Registered sub-sessions.
-        sub_sessions: HashMap<Arc<str>, SessionKind>,
+        sub_sessions: HashMap<Arc<str>, SessionConfig>,
     },
 
     /// [`SamSession`] is configured to be a stream session.
@@ -203,7 +207,7 @@ impl SamSessionKind {
             Self::Datagram { .. } => false,
             Self::Primary { sub_sessions } => sub_sessions
                 .get(session_id)
-                .is_some_and(|kind| core::matches!(kind, SessionKind::Stream)),
+                .is_some_and(|config| core::matches!(config.kind, SessionKind::Stream)),
         }
     }
 
@@ -215,9 +219,9 @@ impl SamSessionKind {
         match self {
             Self::Stream => false,
             Self::Datagram { .. } => true,
-            Self::Primary { sub_sessions } => sub_sessions.get(session_id).is_some_and(|kind| {
+            Self::Primary { sub_sessions } => sub_sessions.get(session_id).is_some_and(|config| {
                 core::matches!(
-                    kind,
+                    config.kind,
                     SessionKind::Datagram | SessionKind::Anonymous | SessionKind::Datagram2,
                 )
             }),
@@ -236,14 +240,15 @@ impl SamSessionKind {
                 SessionKind::Datagram2 => Protocol::Datagram2,
                 _ => unreachable!(),
             },
-            Self::Primary { sub_sessions } => match sub_sessions.get(session_id).expect("to exist")
-            {
-                SessionKind::Stream => Protocol::Streaming,
-                SessionKind::Datagram => Protocol::Datagram,
-                SessionKind::Anonymous => Protocol::Anonymous,
-                SessionKind::Datagram2 => Protocol::Datagram2,
-                _ => unreachable!(),
-            },
+            Self::Primary { sub_sessions } => {
+                match sub_sessions.get(session_id).expect("to exist").kind {
+                    SessionKind::Stream => Protocol::Streaming,
+                    SessionKind::Datagram => Protocol::Datagram,
+                    SessionKind::Anonymous => Protocol::Anonymous,
+                    SessionKind::Datagram2 => Protocol::Datagram2,
+                    _ => unreachable!(),
+                }
+            }
         }
     }
 }
@@ -252,10 +257,12 @@ impl fmt::Debug for SamSessionKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Stream => f.debug_struct("SamSessionKind::Stream").finish(),
-            Self::Datagram { .. } =>
-                f.debug_struct("SamSessionKind::Datagram").finish_non_exhaustive(),
-            Self::Primary { .. } =>
-                f.debug_struct("SamSessionKind::Primary").finish_non_exhaustive(),
+            Self::Datagram { .. } => {
+                f.debug_struct("SamSessionKind::Datagram").finish_non_exhaustive()
+            }
+            Self::Primary { .. } => {
+                f.debug_struct("SamSessionKind::Primary").finish_non_exhaustive()
+            }
         }
     }
 }
