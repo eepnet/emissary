@@ -97,7 +97,7 @@ pub enum SessionKind {
 }
 
 /// Supported SAM versions.
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
 pub enum SamVersion {
     /// v3.1
     V31,
@@ -109,16 +109,101 @@ pub enum SamVersion {
     V33,
 }
 
-impl TryFrom<&str> for SamVersion {
-    type Error = ();
+impl SamVersion {
+    /// Supported versions in descending order.
+    const SUPPORTED: [SamVersion; 3] = [SamVersion::V33, SamVersion::V32, SamVersion::V31];
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    /// Major and minor components of the version.
+    fn components(self) -> [u64; 2] {
+        match self {
+            Self::V31 => [3, 1],
+            Self::V32 => [3, 2],
+            Self::V33 => [3, 3],
+        }
+    }
+
+    /// Negotiate the highest supported version within the requested bounds.
+    ///
+    /// `min` and `max` are optional version strings from the `HELLO` command. A version string
+    /// consists of one or more dot-separated numeric components and follows the same ordering as
+    /// Java I2P's `VersionComparator` (e.g. `3` is lower than `3.0` and `3.0` is lower than `3.1`).
+    /// Missing bounds are unbounded, while unparseable bounds result in no matching version.
+    ///
+    /// `server_max` is the highest version the server is currently willing to advertise.
+    pub fn negotiate(
+        min: Option<&str>,
+        max: Option<&str>,
+        server_max: SamVersion,
+    ) -> Option<SamVersion> {
+        let min = match min {
+            Some(min) => Some(VersionBound::parse(min)?),
+            None => None,
+        };
+        let max = match max {
+            Some(max) => Some(VersionBound::parse(max)?),
+            None => None,
+        };
+
+        Self::SUPPORTED
+            .into_iter()
+            .filter(|version| *version <= server_max)
+            .find(|version| {
+                min.as_ref().is_none_or(|min| min.le(*version))
+                    && max.as_ref().is_none_or(|max| max.ge(*version))
+            })
+    }
+}
+
+impl core::str::FromStr for SamVersion {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "3.1" => Ok(SamVersion::V31),
             "3.2" => Ok(SamVersion::V32),
             "3.3" => Ok(SamVersion::V33),
             _ => Err(()),
         }
+    }
+}
+
+/// Parsed version bound with Java I2P compatible component ordering.
+#[derive(Debug, PartialEq, Eq, Clone)]
+struct VersionBound {
+    /// Numeric version components.
+    components: Vec<u64>,
+}
+
+impl VersionBound {
+    /// Parse a version string into numeric components.
+    fn parse(value: &str) -> Option<Self> {
+        let components = value
+            .split('.')
+            .map(|component| {
+                if component.is_empty() {
+                    return None;
+                }
+
+                component.parse::<u64>().ok()
+            })
+            .collect::<Option<Vec<_>>>()?;
+
+        (!components.is_empty()).then_some(Self { components })
+    }
+
+    /// Compare this bound against a supported SAM version.
+    fn cmp_version(&self, version: SamVersion) -> core::cmp::Ordering {
+        self.components.iter().copied().cmp(version.components().iter().copied())
+    }
+
+    /// Is this bound less than or equal to `version`?
+    fn le(&self, version: SamVersion) -> bool {
+        self.cmp_version(version).is_le()
+    }
+
+    /// Is this bound greater than or equal to `version`?
+    fn ge(&self, version: SamVersion) -> bool {
+        self.cmp_version(version).is_ge()
     }
 }
 
@@ -220,10 +305,10 @@ pub enum SamCommand {
     /// `HELLO VERSION` message.
     Hello {
         /// Minimum supported version, if specified.
-        min: Option<SamVersion>,
+        min: Option<String>,
 
         /// Maximum supported version, if specified.
-        max: Option<SamVersion>,
+        max: Option<String>,
     },
 
     /// `SESSION CREATE` message.
@@ -310,12 +395,15 @@ impl fmt::Display for SamCommand {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Hello { min, max } => write!(f, "SamCommand::Hello({min:?}, {max:?})"),
-            Self::CreateSession { session_id, .. } =>
-                write!(f, "SamCommand::CreateSession({session_id})"),
-            Self::CreateSubSession { session_id, .. } =>
-                write!(f, "SamCommand::CreateSubSession({session_id})"),
-            Self::Connect { session_id, .. } =>
-                write!(f, "SamCommand::StreamConnect({session_id})"),
+            Self::CreateSession { session_id, .. } => {
+                write!(f, "SamCommand::CreateSession({session_id})")
+            }
+            Self::CreateSubSession { session_id, .. } => {
+                write!(f, "SamCommand::CreateSubSession({session_id})")
+            }
+            Self::Connect { session_id, .. } => {
+                write!(f, "SamCommand::StreamConnect({session_id})")
+            }
             Self::Accept { session_id, .. } => write!(f, "SamCommand::StreamAccept({session_id})"),
             Self::Forward { session_id, .. } => write!(f, "SamCommand::Forward({session_id})"),
             Self::NamingLookup { name } => write!(f, "SamCommand::NamingLookup({name})"),
@@ -333,14 +421,8 @@ impl<'a, R: Runtime> TryFrom<ParsedCommand<'a, R>> for SamCommand {
     fn try_from(mut parsed_cmd: ParsedCommand<'a, R>) -> Result<Self, Self::Error> {
         match (parsed_cmd.command, parsed_cmd.subcommand) {
             ("HELLO", Some("VERSION")) => Ok(Self::Hello {
-                min: parsed_cmd
-                    .key_value_pairs
-                    .get("MIN")
-                    .and_then(|value| SamVersion::try_from(*value).ok()),
-                max: parsed_cmd
-                    .key_value_pairs
-                    .get("MAX")
-                    .and_then(|value| SamVersion::try_from(*value).ok()),
+                min: parsed_cmd.key_value_pairs.get("MIN").map(|value| (*value).to_string()),
+                max: parsed_cmd.key_value_pairs.get("MAX").map(|value| (*value).to_string()),
             }),
             ("SESSION", Some("CREATE")) => {
                 // checking that the options have valid values
@@ -993,9 +1075,12 @@ mod tests {
         // min and max are the same
         match SamCommand::parse::<MockRuntime>("HELLO VERSION MIN=3.3 MAX=3.3") {
             Some(SamCommand::Hello {
-                min: Some(SamVersion::V33),
-                max: Some(SamVersion::V33),
-            }) => {}
+                min: Some(min),
+                max: Some(max),
+            }) => {
+                assert_eq!(min.as_str(), "3.3");
+                assert_eq!(max.as_str(), "3.3");
+            }
             response => panic!("invalid response: {response:?}"),
         }
 
@@ -1008,8 +1093,57 @@ mod tests {
             response => panic!("invalid response: {response:?}"),
         }
 
+        // malformed version bounds are preserved so negotiation can reject them
+        match SamCommand::parse::<MockRuntime>("HELLO VERSION MIN=invalid MAX=3.3") {
+            Some(SamCommand::Hello {
+                min: Some(min),
+                max: Some(max),
+            }) => {
+                assert_eq!(min.as_str(), "invalid");
+                assert_eq!(max.as_str(), "3.3");
+            }
+            response => panic!("invalid response: {response:?}"),
+        }
+
         // invalid subcommand
         assert!(SamCommand::parse::<MockRuntime>("HELLO REPLY").is_none());
+    }
+
+    #[test]
+    fn negotiate_hello_version() {
+        for (min, max, expected) in [
+            (None, None, Some(SamVersion::V32)),
+            (None, Some("3.3"), Some(SamVersion::V32)),
+            (Some("3.1"), None, Some(SamVersion::V32)),
+            (Some("3.2"), Some("3.2"), Some(SamVersion::V32)),
+            (Some("3.1"), Some("3.1"), Some(SamVersion::V31)),
+            (Some("3.3"), None, None),
+            (Some("3.3"), Some("3.3"), None),
+            (None, Some("3.1"), Some(SamVersion::V31)),
+            (None, Some("3.2"), Some(SamVersion::V32)),
+            (Some("3"), Some("3"), None),
+            (Some("3"), Some("3.1"), Some(SamVersion::V31)),
+            (Some("3.0"), Some("3.1"), Some(SamVersion::V31)),
+            (Some("3.0"), Some("3.0"), None),
+            (Some("3.2"), Some("3.1"), None),
+            (Some("3.3"), Some("3.2"), None),
+            (Some("invalid"), None, None),
+            (None, Some("invalid"), None),
+            (Some("3.1.0"), Some("3.1.1"), None),
+            (Some("3.1.0"), Some("3.2"), Some(SamVersion::V32)),
+            (Some("3.2.0"), Some("3.2.1"), None),
+        ] {
+            assert_eq!(
+                SamVersion::negotiate(min, max, SamVersion::V32),
+                expected,
+                "min={min:?} max={max:?}",
+            );
+        }
+
+        assert_eq!(
+            SamVersion::negotiate(None, None, SamVersion::V33),
+            Some(SamVersion::V33)
+        );
     }
 
     #[test]
@@ -1120,8 +1254,9 @@ mod tests {
             };
 
             match SamCommand::try_from(invalid_cmd) {
-                Ok(_) =>
-                    panic!("Failed to reject the invalid inbound tunnel length {invalid_in_len:?}",),
+                Ok(_) => {
+                    panic!("Failed to reject the invalid inbound tunnel length {invalid_in_len:?}",)
+                }
                 Err(_) => {}
             }
         }

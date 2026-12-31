@@ -181,7 +181,7 @@ impl<R: Runtime> Stream for SamSocket<R> {
                         };
                     }
                 },
-                WriteState::SendMessage { offset, message } =>
+                WriteState::SendMessage { offset, message } => {
                     match stream.as_mut().poll_write(cx, &message[offset..]) {
                         Poll::Pending => {
                             this.write_state = WriteState::SendMessage { offset, message };
@@ -207,7 +207,8 @@ impl<R: Runtime> Stream for SamSocket<R> {
                                 };
                             }
                         },
-                    },
+                    }
+                }
                 WriteState::Poisoned => {
                     tracing::warn!(
                         target: LOG_TARGET,
@@ -226,12 +227,9 @@ impl<R: Runtime> Stream for SamSocket<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        runtime::{
-            mock::{MockRuntime, MockTcpStream},
-            TcpStream as _,
-        },
-        sam::parser::SamVersion,
+    use crate::runtime::{
+        mock::{MockRuntime, MockTcpStream},
+        TcpStream as _,
     };
     use futures::StreamExt;
     use std::time::Duration;
@@ -302,8 +300,8 @@ mod tests {
             Some(command) => assert_eq!(
                 command,
                 SamCommand::Hello {
-                    min: Some(SamVersion::V31),
-                    max: Some(SamVersion::V33)
+                    min: Some("3.1".to_string()),
+                    max: Some("3.3".to_string())
                 }
             ),
             None => panic!("socket exited"),
