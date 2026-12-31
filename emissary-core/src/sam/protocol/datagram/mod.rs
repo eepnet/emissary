@@ -31,7 +31,7 @@ use hashbrown::HashMap;
 use nom::bytes::complete::take;
 use thingbuf::mpsc::Sender;
 
-use alloc::{borrow::Cow, format, vec::Vec};
+use alloc::{borrow::Cow, format, string::String, vec::Vec};
 use core::marker::PhantomData;
 
 /// Logging target for the file.
@@ -636,7 +636,7 @@ mod tests {
 
     #[test]
     fn raw_listener_prefixes_protocol_and_ports() {
-        let (mut manager, mut rx) = manager(SessionKind::Primary, HashMap::new());
+        let (mut manager, rx) = manager(SessionKind::Primary, HashMap::new());
         assert!(manager
             .add_listener(
                 SessionKind::Anonymous,
@@ -666,7 +666,7 @@ mod tests {
     #[test]
     fn sam_3_1_datagram_omits_port_fields() {
         let (destination, signing_key) = Destination::random();
-        let (tx, mut rx) = channel(16);
+        let (tx, rx) = channel(16);
         let mut manager = DatagramManager::<MockRuntime>::new(
             destination,
             tx,

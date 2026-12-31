@@ -86,9 +86,6 @@ mod tests {
             std::io::ErrorKind::PermissionDenied,
             "permission denied",
         )));
-        assert!(!is_transient_accept_error(&std::io::Error::new(
-            std::io::ErrorKind::Other,
-            "other",
-        )));
+        assert!(!is_transient_accept_error(&std::io::Error::other("other")));
     }
 }
