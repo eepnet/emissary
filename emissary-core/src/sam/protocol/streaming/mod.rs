@@ -269,6 +269,9 @@ pub struct StreamManager<R: Runtime> {
     /// Pending events.
     pending_events: VecDeque<StreamManagerEvent>,
 
+    /// Whether peer information sent to clients includes SAM 3.2 port fields.
+    send_ports: bool,
+
     /// Pending inbound streams.
     ///
     /// Indexed by the remote-selected receive stream ID.
@@ -292,7 +295,7 @@ pub struct StreamManager<R: Runtime> {
 
 impl<R: Runtime> StreamManager<R> {
     /// Create new [`StreamManager`].
-    pub fn new(destination: Destination, signing_key: SigningPrivateKey) -> Self {
+    pub fn new(destination: Destination, signing_key: SigningPrivateKey, send_ports: bool) -> Self {
         let (outbound_tx, outbound_rx) = channel(STREAM_MANAGER_CHANNEL_SIZE);
         let destination_id = destination.id();
 
@@ -307,6 +310,7 @@ impl<R: Runtime> StreamManager<R> {
             outbound_tx,
             pending_events: VecDeque::new(),
             pending_inbound: HashMap::new(),
+            send_ports,
             pending_outbound: HashMap::new(),
             prune_timer: R::timer(PENDING_STREAM_PRUNE_THRESHOLD),
             shutdown_handler: ShutdownHandler::new(),
@@ -499,6 +503,8 @@ impl<R: Runtime> StreamManager<R> {
                 Some(destination.clone()),
                 StreamKind::Inbound {
                     payload: payload.to_vec(),
+                    src_port: dst_port,
+                    dst_port: src_port,
                 },
             ),
             None => {
@@ -520,6 +526,8 @@ impl<R: Runtime> StreamManager<R> {
                     recv_stream_id,
                     payload.to_vec(),
                     &self.signing_key,
+                    dst_port,
+                    src_port,
                 );
 
                 let _ = self.outbound_tx.try_send((
@@ -575,18 +583,38 @@ impl<R: Runtime> StreamManager<R> {
 
         // if the socket wasn't configured to be silent, send the remote's destination
         // to client before the socket is convered into a regural tcp stream
+        let (peer_from_port, peer_to_port) = match &stream_kind {
+            StreamKind::Inbound {
+                src_port, dst_port, ..
+            }
+            | StreamKind::InboundPending {
+                src_port, dst_port, ..
+            } => (*dst_port, *src_port),
+            StreamKind::Outbound {
+                src_port, dst_port, ..
+            } => (*dst_port, *src_port),
+        };
         let initial_message = match &socket {
             // `destination` must exist if this is an inbound stream
-            SocketKind::Accept { silent, .. } | SocketKind::Forwarded { silent, .. } if !silent =>
+            SocketKind::Accept { silent, .. } | SocketKind::Forwarded { silent, .. } if !silent => {
                 Some(
-                    format!(
-                        "{}\n",
-                        base64_encode(destination.expect("to exist").serialized())
-                    )
+                    if self.send_ports {
+                        format!(
+                            "{} FROM_PORT={peer_from_port} TO_PORT={peer_to_port}\n",
+                            base64_encode(destination.expect("to exist").serialized())
+                        )
+                    } else {
+                        format!(
+                            "{}\n",
+                            base64_encode(destination.expect("to exist").serialized())
+                        )
+                    }
                     .into_bytes(),
-                ),
-            SocketKind::Connect { silent, .. } if !silent =>
-                Some(b"STREAM STATUS RESULT=OK\n".to_vec()),
+                )
+            }
+            SocketKind::Connect { silent, .. } if !silent => {
+                Some(b"STREAM STATUS RESULT=OK\n".to_vec())
+            }
             _ => None,
         };
 
@@ -604,16 +632,18 @@ impl<R: Runtime> StreamManager<R> {
         //
         // accept/forward indicates an inbound stream
         match &socket {
-            SocketKind::Connect { .. } =>
+            SocketKind::Connect { .. } => {
                 self.pending_events.push_back(StreamManagerEvent::StreamOpened {
                     destination_id: destination_id.clone(),
                     direction: Direction::Outbound,
-                }),
-            SocketKind::Accept { .. } | SocketKind::Forwarded { .. } =>
+                })
+            }
+            SocketKind::Accept { .. } | SocketKind::Forwarded { .. } => {
                 self.pending_events.push_back(StreamManagerEvent::StreamOpened {
                     destination_id: destination_id.clone(),
                     direction: Direction::Inbound,
-                }),
+                })
+            }
         }
 
         // start new future for the stream in the background
@@ -740,6 +770,8 @@ impl<R: Runtime> StreamManager<R> {
                 send_stream_id,
                 packets,
                 seq_nro,
+                src_port,
+                dst_port,
                 ..
             } = self.pending_inbound.remove(&stream_id).expect("to exist");
 
@@ -753,6 +785,8 @@ impl<R: Runtime> StreamManager<R> {
                     send_stream_id,
                     seq_nro,
                     packets,
+                    src_port,
+                    dst_port,
                 },
             );
         }
@@ -1096,13 +1130,14 @@ impl<R: Runtime> futures::Stream for StreamManager<R> {
         match self.outbound_rx.poll_recv(cx) {
             Poll::Pending => {}
             Poll::Ready(None) => return Poll::Ready(None),
-            Poll::Ready(Some((delivery_style, packet, src_port, dst_port))) =>
+            Poll::Ready(Some((delivery_style, packet, src_port, dst_port))) => {
                 return Poll::Ready(Some(StreamManagerEvent::SendPacket {
                     delivery_style,
                     dst_port,
                     packet,
                     src_port,
-                })),
+                }))
+            }
         }
 
         loop {
@@ -1334,7 +1369,7 @@ mod tests {
 
         let signing_key = SigningPrivateKey::from_bytes(&[0u8; 32]).unwrap();
         let destination = Destination::new::<MockRuntime>(signing_key.public());
-        let mut manager = StreamManager::<MockRuntime>::new(destination, signing_key);
+        let mut manager = StreamManager::<MockRuntime>::new(destination, signing_key, true);
 
         assert!(manager
             .register_listener(ListenerKind::Ephemeral {
@@ -1350,7 +1385,7 @@ mod tests {
         let signing_key = SigningPrivateKey::from_bytes(&[0u8; 32]).unwrap();
         let destination = Destination::new::<MockRuntime>(signing_key.public());
         let destination_id = destination.id();
-        let mut manager = StreamManager::<MockRuntime>::new(destination, signing_key);
+        let mut manager = StreamManager::<MockRuntime>::new(destination, signing_key, true);
 
         let mut packets = (0..3)
             .into_iter()
@@ -1374,7 +1409,7 @@ mod tests {
             .on_packet(I2cpPayload {
                 src_port: 13u16,
                 dst_port: 37u16,
-                protocol: Protocol::Streaming,
+                protocol: Protocol::Streaming.as_u8(),
                 payload: packets.pop_front().unwrap(),
             })
             .is_ok());
@@ -1391,7 +1426,7 @@ mod tests {
             .on_packet(I2cpPayload {
                 src_port: 13u16,
                 dst_port: 37u16,
-                protocol: Protocol::Streaming,
+                protocol: Protocol::Streaming.as_u8(),
                 payload: packets.pop_front().unwrap(),
             })
             .is_ok());
@@ -1399,7 +1434,7 @@ mod tests {
             .on_packet(I2cpPayload {
                 src_port: 13u16,
                 dst_port: 37u16,
-                protocol: Protocol::Streaming,
+                protocol: Protocol::Streaming.as_u8(),
                 payload: packets.pop_front().unwrap(),
             })
             .is_ok());
@@ -1451,7 +1486,7 @@ mod tests {
         let signing_key = SigningPrivateKey::from_bytes(&[0u8; 32]).unwrap();
         let destination = Destination::new::<MockRuntime>(signing_key.public());
         let destination_id = destination.id();
-        let mut manager = StreamManager::<MockRuntime>::new(destination, signing_key);
+        let mut manager = StreamManager::<MockRuntime>::new(destination, signing_key, true);
 
         // register new inbound stream and since there are no listener, the stream will be pending
         let signing_key = SigningPrivateKey::from_bytes(&[1u8; 32]).unwrap();
@@ -1470,7 +1505,7 @@ mod tests {
             .on_packet(I2cpPayload {
                 src_port: 13u16,
                 dst_port: 37u16,
-                protocol: Protocol::Streaming,
+                protocol: Protocol::Streaming.as_u8(),
                 payload: packet,
             })
             .is_ok());
@@ -1530,7 +1565,7 @@ mod tests {
         let local_destination = Destination::new::<MockRuntime>(local_signing_key.public());
         let destination_id = local_destination.id();
         let mut manager =
-            StreamManager::<MockRuntime>::new(local_destination.clone(), local_signing_key);
+            StreamManager::<MockRuntime>::new(local_destination.clone(), local_signing_key, true);
 
         // register new inbound stream and since there are no listener, the stream will be pending
         let remote_signing_key = SigningPrivateKey::from_bytes(&[1u8; 32]).unwrap();
@@ -1551,7 +1586,7 @@ mod tests {
             .on_packet(I2cpPayload {
                 src_port: 13u16,
                 dst_port: 37u16,
-                protocol: Protocol::Streaming,
+                protocol: Protocol::Streaming.as_u8(),
                 payload: packet,
             })
             .is_ok());
@@ -1624,7 +1659,10 @@ mod tests {
         {
             response.clear();
             reader.read_line(&mut response).await.unwrap();
-            assert_eq!(response.trim_end(), serialized);
+            assert_eq!(
+                response.trim_end(),
+                format!("{serialized} FROM_PORT=13 TO_PORT=37")
+            );
         }
     }
 
@@ -1633,7 +1671,7 @@ mod tests {
         let signing_key = SigningPrivateKey::from_bytes(&[0u8; 32]).unwrap();
         let destination = Destination::new::<MockRuntime>(signing_key.public());
         let destination_id = destination.id();
-        let mut manager = StreamManager::<MockRuntime>::new(destination, signing_key);
+        let mut manager = StreamManager::<MockRuntime>::new(destination, signing_key, true);
 
         // register new inbound stream and since there are no listener, the stream will be pending
         let signing_key = SigningPrivateKey::from_bytes(&[1u8; 32]).unwrap();
@@ -1653,7 +1691,7 @@ mod tests {
             .on_packet(I2cpPayload {
                 src_port: 0u16,
                 dst_port: 0u16,
-                protocol: Protocol::Streaming,
+                protocol: Protocol::Streaming.as_u8(),
                 payload: packet
             })
             .is_ok());
@@ -1731,7 +1769,10 @@ mod tests {
             let mut response = String::new();
 
             reader.read_line(&mut response).await.unwrap();
-            assert_eq!(response.trim_end(), serialized);
+            assert_eq!(
+                response.trim_end(),
+                format!("{serialized} FROM_PORT=0 TO_PORT=0")
+            );
         }
     }
 
@@ -1740,7 +1781,7 @@ mod tests {
         let signing_key = SigningPrivateKey::from_bytes(&[0u8; 32]).unwrap();
         let destination = Destination::new::<MockRuntime>(signing_key.public());
         let destination_id = destination.id();
-        let mut manager = StreamManager::<MockRuntime>::new(destination, signing_key);
+        let mut manager = StreamManager::<MockRuntime>::new(destination, signing_key, true);
 
         // register new inbound stream and since there are no listener, the stream will be pending
         let signing_key = SigningPrivateKey::from_bytes(&[1u8; 32]).unwrap();
@@ -1759,7 +1800,7 @@ mod tests {
             .on_packet(I2cpPayload {
                 src_port: 0u16,
                 dst_port: 0u16,
-                protocol: Protocol::Streaming,
+                protocol: Protocol::Streaming.as_u8(),
                 payload: packet
             })
             .is_ok());
@@ -1814,7 +1855,7 @@ mod tests {
                     .on_packet(I2cpPayload {
                         src_port: 0u16,
                         dst_port: 0u16,
-                        protocol: Protocol::Streaming,
+                        protocol: Protocol::Streaming.as_u8(),
                         payload: packet
                     })
                     .is_ok());
@@ -1892,13 +1933,13 @@ mod tests {
         let mut manager1 = {
             let signing_key = SigningPrivateKey::from_bytes(&[0u8; 32]).unwrap();
             let destination = Destination::new::<MockRuntime>(signing_key.public());
-            StreamManager::<MockRuntime>::new(destination, signing_key)
+            StreamManager::<MockRuntime>::new(destination, signing_key, true)
         };
 
         let mut manager2 = {
             let signing_key = SigningPrivateKey::from_bytes(&[1u8; 32]).unwrap();
             let destination = Destination::new::<MockRuntime>(signing_key.public());
-            StreamManager::<MockRuntime>::new(destination, signing_key)
+            StreamManager::<MockRuntime>::new(destination, signing_key, true)
         };
 
         let outbound1 = TunnelId::random();
@@ -1951,7 +1992,7 @@ mod tests {
             .on_packet(I2cpPayload {
                 src_port: 0u16,
                 dst_port: 0u16,
-                protocol: Protocol::Streaming,
+                protocol: Protocol::Streaming.as_u8(),
                 payload: packet.to_vec()
             })
             .is_ok());
@@ -1980,7 +2021,7 @@ mod tests {
             .on_packet(I2cpPayload {
                 src_port: 0u16,
                 dst_port: 0u16,
-                protocol: Protocol::Streaming,
+                protocol: Protocol::Streaming.as_u8(),
                 payload: packet
             })
             .is_ok());
@@ -2009,7 +2050,7 @@ mod tests {
         let mut manager2 = {
             let signing_key = SigningPrivateKey::from_bytes(&[1u8; 32]).unwrap();
             let destination = Destination::new::<MockRuntime>(signing_key.public());
-            StreamManager::<MockRuntime>::new(destination, signing_key)
+            StreamManager::<MockRuntime>::new(destination, signing_key, true)
         };
 
         let mut path_manager = RoutingPathManager::<MockRuntime>::new(
@@ -2072,7 +2113,7 @@ mod tests {
         let mut manager = {
             let signing_key = SigningPrivateKey::from_bytes(&[0u8; 32]).unwrap();
             let destination = Destination::new::<MockRuntime>(signing_key.public());
-            StreamManager::<MockRuntime>::new(destination, signing_key)
+            StreamManager::<MockRuntime>::new(destination, signing_key, true)
         };
 
         let signing_key = SigningPrivateKey::from_bytes(&[1u8; 32]).unwrap();
@@ -2111,7 +2152,7 @@ mod tests {
             .on_packet(I2cpPayload {
                 src_port: 0u16,
                 dst_port: 0u16,
-                protocol: Protocol::Streaming,
+                protocol: Protocol::Streaming.as_u8(),
                 payload: packet
             })
             .is_ok());
@@ -2137,7 +2178,7 @@ mod tests {
         let mut manager = {
             let signing_key = SigningPrivateKey::from_bytes(&[0u8; 32]).unwrap();
             let destination = Destination::new::<MockRuntime>(signing_key.public());
-            StreamManager::<MockRuntime>::new(destination, signing_key)
+            StreamManager::<MockRuntime>::new(destination, signing_key, true)
         };
 
         let signing_key = SigningPrivateKey::from_bytes(&[1u8; 32]).unwrap();
@@ -2177,7 +2218,7 @@ mod tests {
             .on_packet(I2cpPayload {
                 src_port: 0u16,
                 dst_port: 0u16,
-                protocol: Protocol::Streaming,
+                protocol: Protocol::Streaming.as_u8(),
                 payload: packet
             })
             .is_ok());
@@ -2194,7 +2235,7 @@ mod tests {
         // read remote's destination id
         response.clear();
         reader.read_line(&mut response).await.unwrap();
-        assert_eq!(response, format!("{serialized}\n"));
+        assert_eq!(response, format!("{serialized} FROM_PORT=0 TO_PORT=0\n"));
 
         // read payload from syn packet
         response.clear();
@@ -2209,7 +2250,7 @@ mod tests {
         let mut manager = {
             let signing_key = SigningPrivateKey::from_bytes(&[0u8; 32]).unwrap();
             let destination = Destination::new::<MockRuntime>(signing_key.public());
-            StreamManager::<MockRuntime>::new(destination, signing_key)
+            StreamManager::<MockRuntime>::new(destination, signing_key, true)
         };
 
         let signing_key = SigningPrivateKey::from_bytes(&[1u8; 32]).unwrap();
@@ -2230,7 +2271,7 @@ mod tests {
             .on_packet(I2cpPayload {
                 src_port: 0u16,
                 dst_port: 0u16,
-                protocol: Protocol::Streaming,
+                protocol: Protocol::Streaming.as_u8(),
                 payload: packet
             })
             .is_ok());
@@ -2267,7 +2308,7 @@ mod tests {
         // read remote's destination id
         response.clear();
         reader.read_line(&mut response).await.unwrap();
-        assert_eq!(response, format!("{serialized}\n"));
+        assert_eq!(response, format!("{serialized} FROM_PORT=0 TO_PORT=0\n"));
 
         // read payload from syn packet
         response.clear();
@@ -2282,7 +2323,7 @@ mod tests {
         let mut manager = {
             let signing_key = SigningPrivateKey::from_bytes(&[0u8; 32]).unwrap();
             let destination = Destination::new::<MockRuntime>(signing_key.public());
-            StreamManager::<MockRuntime>::new(destination, signing_key)
+            StreamManager::<MockRuntime>::new(destination, signing_key, true)
         };
 
         let signing_key = SigningPrivateKey::from_bytes(&[1u8; 32]).unwrap();
@@ -2302,7 +2343,7 @@ mod tests {
             .on_packet(I2cpPayload {
                 src_port: 0u16,
                 dst_port: 0u16,
-                protocol: Protocol::Streaming,
+                protocol: Protocol::Streaming.as_u8(),
                 payload: packet
             })
             .is_ok());
@@ -2345,13 +2386,13 @@ mod tests {
         let mut manager1 = {
             let signing_key = SigningPrivateKey::from_bytes(&[0u8; 32]).unwrap();
             let destination = Destination::new::<MockRuntime>(signing_key.public());
-            StreamManager::<MockRuntime>::new(destination, signing_key)
+            StreamManager::<MockRuntime>::new(destination, signing_key, true)
         };
 
         let mut manager2 = {
             let signing_key = SigningPrivateKey::from_bytes(&[1u8; 32]).unwrap();
             let destination = Destination::new::<MockRuntime>(signing_key.public());
-            StreamManager::<MockRuntime>::new(destination, signing_key)
+            StreamManager::<MockRuntime>::new(destination, signing_key, true)
         };
 
         let outbound1 = TunnelId::random();
@@ -2404,7 +2445,7 @@ mod tests {
             .on_packet(I2cpPayload {
                 src_port: 0u16,
                 dst_port: 0u16,
-                protocol: Protocol::Streaming,
+                protocol: Protocol::Streaming.as_u8(),
                 payload: packet.to_vec(),
             })
             .is_ok());
@@ -2433,7 +2474,7 @@ mod tests {
             .on_packet(I2cpPayload {
                 src_port: 0u16,
                 dst_port: 0u16,
-                protocol: Protocol::Streaming,
+                protocol: Protocol::Streaming.as_u8(),
                 payload: packet,
             })
             .is_ok());
@@ -2466,7 +2507,7 @@ mod tests {
         let mut manager = {
             let signing_key = SigningPrivateKey::from_bytes(&[1u8; 32]).unwrap();
             let destination = Destination::new::<MockRuntime>(signing_key.public());
-            StreamManager::<MockRuntime>::new(destination, signing_key)
+            StreamManager::<MockRuntime>::new(destination, signing_key, true)
         };
 
         // build syn packet without signature
@@ -2488,7 +2529,7 @@ mod tests {
             manager.on_packet(I2cpPayload {
                 dst_port: 0,
                 payload,
-                protocol: Protocol::Streaming,
+                protocol: Protocol::Streaming.as_u8(),
                 src_port: 0
             }),
             Err(StreamingError::SignatureMissing),
@@ -2500,7 +2541,7 @@ mod tests {
         let mut manager = {
             let signing_key = SigningPrivateKey::from_bytes(&[1u8; 32]).unwrap();
             let destination = Destination::new::<MockRuntime>(signing_key.public());
-            StreamManager::<MockRuntime>::new(destination, signing_key)
+            StreamManager::<MockRuntime>::new(destination, signing_key, true)
         };
 
         // build syn packet without replay protection
@@ -2520,7 +2561,7 @@ mod tests {
             manager.on_packet(I2cpPayload {
                 dst_port: 0,
                 payload: packet.to_vec(),
-                protocol: Protocol::Streaming,
+                protocol: Protocol::Streaming.as_u8(),
                 src_port: 0
             }),
             Err(StreamingError::ReplayProtectionCheckFailed),
@@ -2552,7 +2593,7 @@ mod tests {
 
             Destination::parse(&out).unwrap()
         };
-        let mut manager = StreamManager::<MockRuntime>::new(destination, signing_key);
+        let mut manager = StreamManager::<MockRuntime>::new(destination, signing_key, true);
 
         let payload = vec![
             0, 0, 0, 0, 7, 170, 162, 225, 0, 0, 0, 0, 0, 0, 0, 0, 8, 92, 237, 166, 51, 230, 31, 2,
@@ -2588,7 +2629,7 @@ mod tests {
             .on_packet(I2cpPayload {
                 src_port: 13u16,
                 dst_port: 37u16,
-                protocol: Protocol::Streaming,
+                protocol: Protocol::Streaming.as_u8(),
                 payload,
             })
             .is_ok());
@@ -2619,7 +2660,7 @@ mod tests {
 
             Destination::parse(&out).unwrap()
         };
-        let mut manager = StreamManager::<MockRuntime>::new(destination, signing_key);
+        let mut manager = StreamManager::<MockRuntime>::new(destination, signing_key, true);
 
         let payload = vec![
             0, 0, 0, 0, 7, 170, 162, 225, 0, 0, 0, 0, 0, 0, 0, 0, 8, 92, 237, 166, 51, 230, 31, 2,
@@ -2655,7 +2696,7 @@ mod tests {
             manager.on_packet(I2cpPayload {
                 src_port: 13u16,
                 dst_port: 37u16,
-                protocol: Protocol::Streaming,
+                protocol: Protocol::Streaming.as_u8(),
                 payload,
             }),
             Err(StreamingError::InvalidSignature)
@@ -2667,7 +2708,7 @@ mod tests {
         let mut manager = {
             let signing_key = SigningPrivateKey::from_bytes(&[1u8; 32]).unwrap();
             let destination = Destination::new::<MockRuntime>(signing_key.public());
-            StreamManager::<MockRuntime>::new(destination, signing_key)
+            StreamManager::<MockRuntime>::new(destination, signing_key, true)
         };
 
         let packet = {
@@ -2688,7 +2729,7 @@ mod tests {
             manager.on_packet(I2cpPayload {
                 src_port: 13u16,
                 dst_port: 37u16,
-                protocol: Protocol::Streaming,
+                protocol: Protocol::Streaming.as_u8(),
                 payload: packet,
             }),
             Err(StreamingError::ReplayProtectionCheckFailed)
@@ -2703,7 +2744,7 @@ mod tests {
 
         let signing_key = SigningPrivateKey::from_bytes(&[0u8; 32]).unwrap();
         let destination = Destination::new::<MockRuntime>(signing_key.public());
-        let mut manager = StreamManager::<MockRuntime>::new(destination, signing_key);
+        let mut manager = StreamManager::<MockRuntime>::new(destination, signing_key, true);
 
         let input = vec![
             226, 27, 26, 214, 19, 0, 72, 226, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 8, 233, 2, 49, 0, 0,
@@ -2742,7 +2783,7 @@ mod tests {
         match manager.on_packet(I2cpPayload {
             src_port: 13u16,
             dst_port: 37u16,
-            protocol: Protocol::Streaming,
+            protocol: Protocol::Streaming.as_u8(),
             payload: input,
         }) {
             Err(StreamingError::ReplayProtectionCheckFailed) => {}
@@ -2757,13 +2798,13 @@ mod tests {
         let mut manager1 = {
             let signing_key = SigningPrivateKey::from_bytes(&[0u8; 32]).unwrap();
             let destination = Destination::new::<MockRuntime>(signing_key.public());
-            StreamManager::<MockRuntime>::new(destination, signing_key)
+            StreamManager::<MockRuntime>::new(destination, signing_key, true)
         };
 
         let mut manager2 = {
             let signing_key = SigningPrivateKey::from_bytes(&[1u8; 32]).unwrap();
             let destination = Destination::new::<MockRuntime>(signing_key.public());
-            StreamManager::<MockRuntime>::new(destination, signing_key)
+            StreamManager::<MockRuntime>::new(destination, signing_key, true)
         };
 
         // register listener for `manager1`
@@ -2820,13 +2861,13 @@ mod tests {
         let mut manager1 = {
             let signing_key = SigningPrivateKey::from_bytes(&[0u8; 32]).unwrap();
             let destination = Destination::new::<MockRuntime>(signing_key.public());
-            StreamManager::<MockRuntime>::new(destination, signing_key)
+            StreamManager::<MockRuntime>::new(destination, signing_key, true)
         };
 
         let mut manager2 = {
             let signing_key = SigningPrivateKey::from_bytes(&[1u8; 32]).unwrap();
             let destination = Destination::new::<MockRuntime>(signing_key.public());
-            StreamManager::<MockRuntime>::new(destination, signing_key)
+            StreamManager::<MockRuntime>::new(destination, signing_key, true)
         };
 
         let outbound1 = TunnelId::random();
@@ -2884,7 +2925,7 @@ mod tests {
             .on_packet(I2cpPayload {
                 src_port,
                 dst_port,
-                protocol: Protocol::Streaming,
+                protocol: Protocol::Streaming.as_u8(),
                 payload: packet.to_vec()
             })
             .is_ok());
@@ -2913,7 +2954,7 @@ mod tests {
             .on_packet(I2cpPayload {
                 src_port: 1337u16,
                 dst_port: 1338u16,
-                protocol: Protocol::Streaming,
+                protocol: Protocol::Streaming.as_u8(),
                 payload: packet
             })
             .is_ok());
@@ -2942,7 +2983,7 @@ mod tests {
         let mut manager2 = {
             let signing_key = SigningPrivateKey::from_bytes(&[1u8; 32]).unwrap();
             let destination = Destination::new::<MockRuntime>(signing_key.public());
-            StreamManager::<MockRuntime>::new(destination, signing_key)
+            StreamManager::<MockRuntime>::new(destination, signing_key, true)
         };
 
         let mut outbound = (0..3).map(|_| TunnelId::random()).collect::<HashSet<_>>();
@@ -3032,13 +3073,13 @@ mod tests {
         let mut manager1 = {
             let signing_key = SigningPrivateKey::from_bytes(&[0u8; 32]).unwrap();
             let destination = Destination::new::<MockRuntime>(signing_key.public());
-            StreamManager::<MockRuntime>::new(destination, signing_key)
+            StreamManager::<MockRuntime>::new(destination, signing_key, true)
         };
 
         let mut manager2 = {
             let signing_key = SigningPrivateKey::from_bytes(&[1u8; 32]).unwrap();
             let destination = Destination::new::<MockRuntime>(signing_key.public());
-            StreamManager::<MockRuntime>::new(destination, signing_key)
+            StreamManager::<MockRuntime>::new(destination, signing_key, true)
         };
 
         let outbound1 = TunnelId::random();
@@ -3106,7 +3147,7 @@ mod tests {
             .on_packet(I2cpPayload {
                 src_port: 0u16,
                 dst_port: 0u16,
-                protocol: Protocol::Streaming,
+                protocol: Protocol::Streaming.as_u8(),
                 payload: packet.to_vec()
             })
             .is_ok());
@@ -3135,7 +3176,7 @@ mod tests {
             .on_packet(I2cpPayload {
                 src_port: 0u16,
                 dst_port: 0u16,
-                protocol: Protocol::Streaming,
+                protocol: Protocol::Streaming.as_u8(),
                 payload: packet
             })
             .is_ok());
@@ -3166,7 +3207,7 @@ mod tests {
         let mut manager2 = {
             let signing_key = SigningPrivateKey::from_bytes(&[1u8; 32]).unwrap();
             let destination = Destination::new::<MockRuntime>(signing_key.public());
-            StreamManager::<MockRuntime>::new(destination, signing_key)
+            StreamManager::<MockRuntime>::new(destination, signing_key, true)
         };
 
         let mut path_manager = RoutingPathManager::<MockRuntime>::new(

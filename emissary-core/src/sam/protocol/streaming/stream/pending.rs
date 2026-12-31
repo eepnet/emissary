@@ -87,6 +87,12 @@ pub struct PendingStream<R: Runtime> {
 
     /// Current sequnce number of the remote peer.
     pub seq_nro: u32,
+
+    /// Local source port for packets sent on this stream.
+    pub src_port: u16,
+
+    /// Remote destination port for packets sent on this stream.
+    pub dst_port: u16,
 }
 
 impl<R: Runtime> PendingStream<R> {
@@ -99,6 +105,8 @@ impl<R: Runtime> PendingStream<R> {
         recv_stream_id: u32,
         syn_payload: Vec<u8>,
         signing_key: &SigningPrivateKey,
+        src_port: u16,
+        dst_port: u16,
     ) -> (Self, Vec<u8>) {
         let send_stream_id = R::rng().next_u32();
         let packet = PacketBuilder::new(send_stream_id)
@@ -122,6 +130,8 @@ impl<R: Runtime> PendingStream<R> {
                 recv_stream_id,
                 send_stream_id,
                 seq_nro: 0u32,
+                src_port,
+                dst_port,
             },
             packet,
         )
@@ -220,6 +230,8 @@ mod tests {
             1337u32,
             vec![],
             &SigningPrivateKey::random(NoopRuntime::rng()),
+            0,
+            0,
         );
 
         let packet = PacketBuilder::new(stream.send_stream_id)
@@ -243,6 +255,8 @@ mod tests {
             1337u32,
             vec![],
             &SigningPrivateKey::random(NoopRuntime::rng()),
+            0,
+            0,
         );
 
         let packet = PacketBuilder::new(stream.send_stream_id)
@@ -267,6 +281,8 @@ mod tests {
             1337u32,
             vec![],
             &SigningPrivateKey::random(NoopRuntime::rng()),
+            0,
+            0,
         );
 
         let packet = PacketBuilder::new(stream.send_stream_id)
@@ -291,6 +307,8 @@ mod tests {
             1337u32,
             vec![],
             &SigningPrivateKey::random(NoopRuntime::rng()),
+            0,
+            0,
         );
 
         for i in 1..=3 {
@@ -337,6 +355,8 @@ mod tests {
             1337u32,
             vec![],
             &SigningPrivateKey::random(NoopRuntime::rng()),
+            0,
+            0,
         );
 
         match stream.on_packet(vec![1, 2, 3, 4]) {
@@ -354,6 +374,8 @@ mod tests {
             1337u32,
             vec![],
             &SigningPrivateKey::random(NoopRuntime::rng()),
+            0,
+            0,
         );
 
         for i in 1..=INITIAL_WINDOW_SIZE {
@@ -402,6 +424,8 @@ mod tests {
             1337u32,
             vec![1, 2, 3, 4],
             &SigningPrivateKey::random(NoopRuntime::rng()),
+            0,
+            0,
         );
 
         match stream.packets.pop_front() {

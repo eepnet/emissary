@@ -219,6 +219,12 @@ pub enum StreamKind {
     Inbound {
         /// Payload of the `SYN` packet, may be empty.
         payload: Vec<u8>,
+
+        /// Local source port for packets sent on this stream.
+        src_port: u16,
+
+        /// Remote destination port for packets sent on this stream.
+        dst_port: u16,
     },
 
     /// Stream was pending before a listener was ready to accept it and there may have been data
@@ -233,6 +239,12 @@ pub enum StreamKind {
 
         /// Received packets, if any.
         packets: VecDeque<Vec<u8>>,
+
+        /// Local source port for packets sent on this stream.
+        src_port: u16,
+
+        /// Remote destination port for packets sent on this stream.
+        dst_port: u16,
     },
 
     /// Outbound stream.
@@ -586,7 +598,11 @@ impl<R: Runtime> Stream<R> {
 
         let (send_stream_id, initial_message, highest_ack, src_port, dst_port, unacked, rto_timer) =
             match state {
-                StreamKind::Inbound { payload } => {
+                StreamKind::Inbound {
+                    payload,
+                    src_port,
+                    dst_port,
+                } => {
                     let send_stream_id = R::rng().next_u32();
                     let packet = PacketBuilder::new(send_stream_id)
                         .with_send_stream_id(recv_stream_id)
@@ -604,8 +620,8 @@ impl<R: Runtime> Stream<R> {
                             Some(routing_path) => DeliveryStyle::ViaRoute { routing_path },
                         },
                         packet.to_vec(),
-                        0u16,
-                        0u16,
+                        src_port,
+                        dst_port,
                     )) {
                         tracing::warn!(
                             target: LOG_TARGET,
@@ -630,8 +646,8 @@ impl<R: Runtime> Stream<R> {
                             (None, true) => None,
                         },
                         0u32,
-                        0u16, // TODO: correct?
-                        0u16, // TODO: correct?
+                        src_port,
+                        dst_port,
                         BTreeMap::from([(
                             0,
                             PendingPacket {
@@ -647,6 +663,8 @@ impl<R: Runtime> Stream<R> {
                     send_stream_id,
                     seq_nro,
                     packets,
+                    src_port,
+                    dst_port,
                 } => {
                     let combined = packets.into_iter().fold(Vec::new(), |mut message, packet| {
                         message.extend_from_slice(&packet);
@@ -675,8 +693,8 @@ impl<R: Runtime> Stream<R> {
                             }
                         },
                         seq_nro,
-                        0u16, // TODO: correct?
-                        0u16, // TODO: correct?
+                        src_port,
+                        dst_port,
                         BTreeMap::new(),
                         None,
                     )
@@ -1203,11 +1221,12 @@ impl<R: Runtime> Future for Stream<R> {
                             this.write_state = WriteState::GetMessage;
                             break;
                         }
-                        Some(message) =>
+                        Some(message) => {
                             this.write_state = WriteState::WriteMessage {
                                 offset: 0usize,
                                 message,
-                            },
+                            }
+                        }
                     },
                     Poll::Ready(None) => return Poll::Ready(this.recv_stream_id),
                     Poll::Ready(Some(StreamEvent::ShutDown)) => {
@@ -1217,8 +1236,9 @@ impl<R: Runtime> Future for Stream<R> {
                     }
                     Poll::Ready(Some(StreamEvent::Packet { packet })) => {
                         match this.on_packet(packet) {
-                            Err(StreamingError::Closed | StreamingError::SequenceNumberTooHigh) =>
-                                return Poll::Ready(this.recv_stream_id),
+                            Err(StreamingError::Closed | StreamingError::SequenceNumberTooHigh) => {
+                                return Poll::Ready(this.recv_stream_id)
+                            }
                             Err(error) => {
                                 tracing::debug!(
                                     target: LOG_TARGET,
@@ -1232,11 +1252,12 @@ impl<R: Runtime> Future for Stream<R> {
                                 this.write_state = WriteState::GetMessage;
                             }
                             Ok(()) => match this.inbound_context.pop_message() {
-                                Some(message) =>
+                                Some(message) => {
                                     this.write_state = WriteState::WriteMessage {
                                         offset: 0usize,
                                         message,
-                                    },
+                                    }
+                                }
                                 None => this.write_state = WriteState::GetMessage,
                             },
                         }
@@ -1280,8 +1301,9 @@ impl<R: Runtime> Future for Stream<R> {
                     }
                     Poll::Ready(Some(StreamEvent::Packet { packet })) => {
                         match this.on_packet(packet) {
-                            Err(StreamingError::Closed | StreamingError::SequenceNumberTooHigh) =>
-                                return Poll::Ready(this.recv_stream_id),
+                            Err(StreamingError::Closed | StreamingError::SequenceNumberTooHigh) => {
+                                return Poll::Ready(this.recv_stream_id)
+                            }
                             Err(error) => {
                                 tracing::debug!(
                                     target: LOG_TARGET,
@@ -1377,7 +1399,7 @@ impl<R: Runtime> Future for Stream<R> {
                             this.rto_timer = Some(R::timer(*this.rto));
                         }
                     }
-                    true if !core::matches!(this.read_state, SocketState::Closed) =>
+                    true if !core::matches!(this.read_state, SocketState::Closed) => {
                         match Pin::new(&mut this.stream)
                             .as_mut()
                             .poll_read(cx, &mut this.read_buffer)
@@ -1395,7 +1417,8 @@ impl<R: Runtime> Future for Stream<R> {
                             Poll::Ready(Ok(nread)) => {
                                 this.read_state = SocketState::SendMessage { offset: nread };
                             }
-                        },
+                        }
+                    }
                     true => break,
                 },
                 SocketState::SendMessage { offset } => {
@@ -1554,7 +1577,11 @@ mod tests {
                         signing_key,
                     },
                     Default::default(),
-                    StreamKind::Inbound { payload: vec![] },
+                    StreamKind::Inbound {
+                        payload: vec![],
+                        src_port: 0,
+                        dst_port: 0,
+                    },
                     handle,
                 ),
                 Self {
@@ -1681,7 +1708,11 @@ mod tests {
                             signing_key: inbound_signing_key,
                         },
                         Default::default(),
-                        StreamKind::Inbound { payload: vec![] },
+                        StreamKind::Inbound {
+                            payload: vec![],
+                            src_port: 0,
+                            dst_port: 0,
+                        },
                         inbound_path_handle,
                     ),
                     Self {
