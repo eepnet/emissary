@@ -109,10 +109,10 @@ pub enum SamVersion {
     V33,
 }
 
-impl TryFrom<&str> for SamVersion {
-    type Error = ();
+impl core::str::FromStr for SamVersion {
+    type Err = ();
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "3.1" => Ok(SamVersion::V31),
             "3.2" => Ok(SamVersion::V32),
@@ -336,11 +336,11 @@ impl<'a, R: Runtime> TryFrom<ParsedCommand<'a, R>> for SamCommand {
                 min: parsed_cmd
                     .key_value_pairs
                     .get("MIN")
-                    .and_then(|value| SamVersion::try_from(*value).ok()),
+                    .and_then(|value| value.parse::<SamVersion>().ok()),
                 max: parsed_cmd
                     .key_value_pairs
                     .get("MAX")
-                    .and_then(|value| SamVersion::try_from(*value).ok()),
+                    .and_then(|value| value.parse::<SamVersion>().ok()),
             }),
             ("SESSION", Some("CREATE")) => {
                 // checking that the options have valid values
