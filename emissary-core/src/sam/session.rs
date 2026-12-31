@@ -1232,15 +1232,15 @@ impl<R: Runtime> SamSession<R> {
             ids.insert(Arc::clone(&session_id));
         }
 
-        if core::matches!(session_kind, SessionKind::Stream) {
-            if self
+        if core::matches!(session_kind, SessionKind::Stream)
+            && self
                 .stream_manager
                 .add_sub_session(Arc::clone(&session_id), config.listen_port)
                 .is_err()
-            {
-                self.session_ids.write().remove(&session_id);
-                return b"SESSION STATUS RESULT=I2P_ERROR MESSAGE=\"duplicate stream listen port\"\n".to_vec();
-            }
+        {
+            self.session_ids.write().remove(&session_id);
+            return b"SESSION STATUS RESULT=I2P_ERROR MESSAGE=\"duplicate stream listen port\"\n"
+                .to_vec();
         }
 
         // if session kind indicated datagrams, attempt to add listener into `DatagramManager`

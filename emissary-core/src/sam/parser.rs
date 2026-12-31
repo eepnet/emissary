@@ -346,16 +346,16 @@ impl SamVersion {
             .into_iter()
             .filter(|version| *version <= server_max)
             .find(|version| {
-                min.as_ref().map_or(true, |min| min.le(*version))
-                    && max.as_ref().map_or(true, |max| max.ge(*version))
+                min.as_ref().is_none_or(|min| min.le(*version))
+                    && max.as_ref().is_none_or(|max| max.ge(*version))
             })
     }
 }
 
-impl TryFrom<&str> for SamVersion {
-    type Error = ();
+impl core::str::FromStr for SamVersion {
+    type Err = ();
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "3.1" => Ok(SamVersion::V31),
             "3.2" => Ok(SamVersion::V32),
