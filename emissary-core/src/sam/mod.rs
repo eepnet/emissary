@@ -51,6 +51,7 @@ use alloc::{
     sync::Arc,
     vec::Vec,
 };
+
 use core::{
     future::Future,
     mem,
@@ -58,6 +59,10 @@ use core::{
     pin::Pin,
     task::{Context, Poll},
 };
+#[cfg(feature = "std")]
+use parking_lot::RwLock;
+#[cfg(feature = "no_std")]
+use spin::rwlock::RwLock;
 
 mod parser;
 mod pending;
@@ -270,6 +275,9 @@ pub struct SamServer<R: Runtime> {
     /// Session ID to `DestinationId` mappings.
     session_id_destinations: HashMap<Arc<str>, DestinationId>,
 
+    /// Globally reserved session and sub-session IDs.
+    session_ids: Arc<RwLock<HashSet<Arc<str>>>>,
+
     /// SAMv3 datagram socket handle.
     socket_handle: UdpSocketHandle,
 
@@ -343,6 +351,7 @@ impl<R: Runtime> SamServer<R> {
             pending_sessions: SessionContext::new(),
             profile_storage,
             session_id_destinations: HashMap::new(),
+            session_ids: Arc::new(RwLock::new(HashSet::new())),
             socket_handle,
             sub_session_rx,
             sub_session_tx,
@@ -473,6 +482,7 @@ impl<R: Runtime> Future for SamServer<R> {
                         // reject connection by closing the socket
                         if this.active_sessions.contains_key(&session_id)
                             || this.pending_sessions.contains_key(&session_id)
+                            || this.session_ids.read().contains(&session_id)
                         {
                             tracing::warn!(
                                 target: LOG_TARGET,
@@ -483,7 +493,7 @@ impl<R: Runtime> Future for SamServer<R> {
                             R::spawn(async move {
                                 let _ = socket
                                     .send_message_blocking(
-                                        b"SESSION STATUS RESULT=DUPLICATE_ID".to_vec(),
+                                        b"SESSION STATUS RESULT=DUPLICATED_ID\n".to_vec(),
                                     )
                                     .await;
                             });
@@ -503,7 +513,7 @@ impl<R: Runtime> Future for SamServer<R> {
                             R::spawn(async move {
                                 let _ = socket
                                     .send_message_blocking(
-                                        b"SESSION STATUS RESULT=DUPLICATE_DEST".to_vec(),
+                                        b"SESSION STATUS RESULT=DUPLICATED_DEST\n".to_vec(),
                                     )
                                     .await;
                             });
@@ -564,6 +574,8 @@ impl<R: Runtime> Future for SamServer<R> {
                             with_recycle(COMMAND_CHANNEL_SIZE, SamSessionCommandRecycle::default());
                         let netdb_handle = this.netdb_handle.clone();
 
+                        this.session_ids.write().insert(Arc::clone(&session_id));
+
                         this.pending_sessions.insert(
                             Arc::clone(&session_id),
                             tx,
@@ -583,6 +595,7 @@ impl<R: Runtime> Future for SamServer<R> {
                                 core::matches!(session_kind, SessionKind::Primary)
                                     .then(|| this.sub_session_tx.clone()),
                                 version,
+                                Arc::clone(&this.session_ids),
                             )
                             .run(),
                         );
@@ -812,6 +825,7 @@ impl<R: Runtime> Future for SamServer<R> {
                         "session terminated",
                     );
                     this.active_sessions.remove(&session_id);
+                    this.session_ids.write().remove(&session_id);
 
                     if let Some(destination_id) = this.session_id_destinations.remove(&session_id) {
                         this.active_destinations.remove(&destination_id);

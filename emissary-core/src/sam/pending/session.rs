@@ -39,6 +39,11 @@ use thingbuf::mpsc::{Receiver, Sender};
 use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 use core::time::Duration;
 
+#[cfg(feature = "std")]
+use parking_lot::RwLock;
+#[cfg(feature = "no_std")]
+use spin::rwlock::RwLock;
+
 /// Logging target for the file.
 const LOG_TARGET: &str = "emissary::sam::pending::session";
 
@@ -94,6 +99,9 @@ pub struct SamSessionContext<R: Runtime> {
 
     /// Negotiated SAM version.
     pub version: SamVersion,
+
+    /// Globally reserved session IDs.
+    pub session_ids: Arc<RwLock<HashSet<Arc<str>>>>,
 }
 
 /// Pending SAMv3 sessions.
@@ -151,6 +159,9 @@ pub struct PendingSamSession<R: Runtime> {
 
     /// Negotiated SAM version.
     version: SamVersion,
+
+    /// Globally reserved session IDs.
+    session_ids: Arc<RwLock<HashSet<Arc<str>>>>,
 }
 
 impl<R: Runtime> PendingSamSession<R> {
@@ -170,6 +181,7 @@ impl<R: Runtime> PendingSamSession<R> {
         profile_storage: ProfileStorage<R>,
         sub_session_tx: Option<Sender<SubSessionCommand>>,
         version: SamVersion,
+        session_ids: Arc<RwLock<HashSet<Arc<str>>>>,
     ) -> Self {
         Self {
             address_book,
@@ -188,6 +200,7 @@ impl<R: Runtime> PendingSamSession<R> {
             sub_session_tx,
             tunnel_pool_future,
             version,
+            session_ids,
         }
     }
 
@@ -288,6 +301,7 @@ impl<R: Runtime> PendingSamSession<R> {
             sub_session_tx: self.sub_session_tx,
             tunnel_pool_handle,
             version: self.version,
+            session_ids: self.session_ids,
         })
     }
 }

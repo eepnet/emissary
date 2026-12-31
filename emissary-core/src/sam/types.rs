@@ -20,7 +20,10 @@ use crate::{
     crypto::{StaticPrivateKey, StaticPublicKey},
     primitives::{Destination as Dest, DestinationId, Mapping},
     runtime::Runtime,
-    sam::{parser::SessionKind, socket::SamSocket},
+    sam::{
+        parser::{SessionConfig, SessionKind},
+        socket::SamSocket,
+    },
 };
 
 use hashbrown::HashMap;
@@ -194,7 +197,7 @@ pub enum SamSessionKind {
     /// [`SamSession`] is configured to be a primary sessions, supporting multiple sub-sessions.
     Primary {
         /// Registered sub-sessions.
-        sub_sessions: HashMap<Arc<str>, SessionKind>,
+        sub_sessions: HashMap<Arc<str>, SessionConfig>,
     },
 
     /// [`SamSession`] is configured to be a stream session.
@@ -218,7 +221,7 @@ impl SamSessionKind {
             Self::Datagram { .. } => false,
             Self::Primary { sub_sessions } => sub_sessions
                 .get(session_id)
-                .is_some_and(|kind| core::matches!(kind, SessionKind::Stream)),
+                .is_some_and(|config| core::matches!(config.kind, SessionKind::Stream)),
         }
     }
 
@@ -227,14 +230,15 @@ impl SamSessionKind {
         match self {
             Self::Stream => None,
             Self::Datagram { kind } => Some(*kind),
-            Self::Primary { sub_sessions } => {
-                sub_sessions.get(session_id).copied().filter(|kind| {
+            Self::Primary { sub_sessions } => sub_sessions
+                .get(session_id)
+                .filter(|config| {
                     core::matches!(
-                        kind,
+                        config.kind,
                         SessionKind::Datagram | SessionKind::Anonymous | SessionKind::Datagram2,
                     )
                 })
-            }
+                .map(|config| config.kind),
         }
     }
 
@@ -245,7 +249,9 @@ impl SamSessionKind {
         let kind = match self {
             Self::Stream => return crate::protocol::Protocol::Streaming.as_u8(),
             Self::Datagram { kind } => kind,
-            Self::Primary { sub_sessions } => sub_sessions.get(session_id).expect("to exist"),
+            Self::Primary { sub_sessions } => {
+                &sub_sessions.get(session_id).expect("to exist").kind
+            }
         };
 
         match kind {
