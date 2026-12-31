@@ -46,7 +46,7 @@ use core::{
 const LOG_TARGET: &str = "emissary::sam::pending::connection";
 
 /// Highest SAM version advertised by the server.
-const SUPPORTED_SAM_VERSION: SamVersion = SamVersion::V32;
+const SUPPORTED_SAM_VERSION: SamVersion = SamVersion::V33;
 
 /// Keep-alive timeout.
 const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -552,7 +552,7 @@ mod tests {
 
             match connection.state {
                 PendingConnectionState::Handshaked {
-                    version: SamVersion::V32,
+                    version: SamVersion::V33,
                     ..
                 } => break,
                 _ => {}
@@ -566,7 +566,7 @@ mod tests {
         let mut response = String::new();
         reader.read_line(&mut response).await.unwrap();
 
-        assert_eq!(response, "HELLO REPLY RESULT=OK VERSION=3.2\n");
+        assert_eq!(response, "HELLO REPLY RESULT=OK VERSION=3.3\n");
 
         // verify connection times out
         match connection.await {
@@ -597,7 +597,7 @@ mod tests {
 
             match connection.state {
                 PendingConnectionState::Handshaked {
-                    version: SamVersion::V32,
+                    version: SamVersion::V33,
                     ..
                 } => break,
                 _ => {}
@@ -611,7 +611,7 @@ mod tests {
         let mut response = String::new();
         reader.read_line(&mut response).await.unwrap();
 
-        assert_eq!(response, "HELLO REPLY RESULT=OK VERSION=3.2\n");
+        assert_eq!(response, "HELLO REPLY RESULT=OK VERSION=3.3\n");
     }
 
     #[tokio::test(start_paused = true)]
@@ -675,7 +675,7 @@ mod tests {
 
             match connection.state {
                 PendingConnectionState::Handshaked {
-                    version: SamVersion::V32,
+                    version: SamVersion::V33,
                     ..
                 } => break,
                 _ => {}
@@ -689,11 +689,11 @@ mod tests {
         let mut response = String::new();
         reader.read_line(&mut response).await.unwrap();
 
-        assert_eq!(response, "HELLO REPLY RESULT=OK VERSION=3.2\n");
+        assert_eq!(response, "HELLO REPLY RESULT=OK VERSION=3.3\n");
     }
 
     #[tokio::test(start_paused = true)]
-    async fn client_requests_version_3_3_is_capped() {
+    async fn client_requests_version_3_3() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (stream1, stream2) = tokio::join!(listener.accept(), MockTcpStream::connect(address));
@@ -712,7 +712,7 @@ mod tests {
 
             match connection.state {
                 PendingConnectionState::Handshaked {
-                    version: SamVersion::V32,
+                    version: SamVersion::V33,
                     ..
                 } => break,
                 _ => {}
@@ -725,7 +725,7 @@ mod tests {
         let mut response = String::new();
         reader.read_line(&mut response).await.unwrap();
 
-        assert_eq!(response, "HELLO REPLY RESULT=OK VERSION=3.2\n");
+        assert_eq!(response, "HELLO REPLY RESULT=OK VERSION=3.3\n");
     }
 
     #[tokio::test(start_paused = true)]
@@ -737,7 +737,7 @@ mod tests {
         let connection = PendingSamConnection::<MockRuntime>::new(stream2.unwrap());
         let mut stream = stream1.unwrap().0;
 
-        stream.write_all(b"HELLO VERSION MIN=3.3 MAX=3.3\n").await.unwrap();
+        stream.write_all(b"HELLO VERSION MIN=3.4 MAX=3.4\n").await.unwrap();
 
         match tokio::time::timeout(Duration::from_secs(5), connection).await.unwrap() {
             Err(Error::InvalidState) => {}
@@ -798,7 +798,7 @@ mod tests {
 
             match connection.state {
                 PendingConnectionState::Handshaked {
-                    version: SamVersion::V32,
+                    version: SamVersion::V33,
                     ..
                 } => break,
                 _ => {}
@@ -812,7 +812,7 @@ mod tests {
         let mut response = String::new();
         reader.read_line(&mut response).await.unwrap();
 
-        assert_eq!(response, "HELLO REPLY RESULT=OK VERSION=3.2\n");
+        assert_eq!(response, "HELLO REPLY RESULT=OK VERSION=3.3\n");
 
         // send handshake
         let mut stream = reader.into_inner();
@@ -824,7 +824,7 @@ mod tests {
         match tokio::time::timeout(Duration::from_secs(5), connection).await.unwrap() {
             Ok(ConnectionKind::Session {
                 session_id,
-                version: SamVersion::V32,
+                version: SamVersion::V33,
                 session_kind: SessionKind::Stream,
                 ..
             }) => {
