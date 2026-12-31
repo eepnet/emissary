@@ -26,7 +26,7 @@ use crate::{
     protocol::Protocol,
     runtime::{AddressBook, JoinSet, Runtime},
     sam::{
-        parser::{DestinationContext, SamCommand, SessionKind},
+        parser::{DestinationContext, SamCommand, SamVersion, SessionKind},
         pending::session::SamSessionContext,
         protocol::{
             datagram::DatagramManager,
@@ -34,8 +34,8 @@ use crate::{
         },
         socket::SamSocket,
         types::{
-            PendingSession, PendingSessionState, PublicKeyContext, SamSessionCommand,
-            SamSessionCommandRecycle, SamSessionKind,
+            PendingDatagram, PendingSession, PendingSessionState, PublicKeyContext,
+            SamSessionCommand, SamSessionCommandRecycle, SamSessionKind,
         },
         SubSessionCommand,
     },
@@ -63,6 +63,16 @@ use core::{
 
 /// Logging target for the file.
 const LOG_TARGET: &str = "emissary::sam::session";
+
+/// Parse an optional `u16` option from a datagram options mapping.
+fn datagram_option_u16(options: &Option<Mapping>, key: &'static str) -> Option<u16> {
+    options.as_ref().and_then(|options| options.get(&key.into()))?.parse().ok()
+}
+
+/// Parse an optional `u8` option from a datagram options mapping.
+fn datagram_option_u8(options: &Option<Mapping>, key: &'static str) -> Option<u8> {
+    options.as_ref().and_then(|options| options.get(&key.into()))?.parse().ok()
+}
 
 /// Active SAMv3 session.
 pub struct SamSession<R: Runtime> {
@@ -124,6 +134,15 @@ pub struct SamSession<R: Runtime> {
     /// Session kind.
     session_kind: SamSessionKind,
 
+    /// Default I2CP source port for this session.
+    from_port: u16,
+
+    /// Default I2CP destination port for this session.
+    to_port: u16,
+
+    /// Default I2CP protocol byte for this session.
+    protocol: u8,
+
     /// Signing key.
     signing_key: SigningPrivateKey,
 
@@ -163,6 +182,7 @@ impl<R: Runtime> SamSession<R> {
             session_kind,
             sub_session_tx,
             tunnel_pool_handle,
+            version,
         } = context;
 
         let (session_destination, dest, privkey, public_key_context, signing_key) = {
@@ -257,6 +277,20 @@ impl<R: Runtime> SamSession<R> {
             format!("SESSION STATUS RESULT=OK DESTINATION={privkey}\n").as_bytes().to_vec(),
         );
 
+        let from_port =
+            options.get("FROM_PORT").and_then(|port| port.parse::<u16>().ok()).unwrap_or(0);
+        let to_port = options.get("TO_PORT").and_then(|port| port.parse::<u16>().ok()).unwrap_or(0);
+        let protocol = match session_kind {
+            SessionKind::Stream => Protocol::Streaming.as_u8(),
+            SessionKind::Datagram => Protocol::Datagram.as_u8(),
+            SessionKind::Datagram2 => Protocol::Datagram2.as_u8(),
+            SessionKind::Anonymous => options
+                .get("PROTOCOL")
+                .and_then(|protocol| protocol.parse::<u8>().ok())
+                .unwrap_or(Protocol::Anonymous.as_u8()),
+            SessionKind::Primary => 0,
+        };
+
         Self {
             address_book,
             datagram_manager: DatagramManager::new(
@@ -264,6 +298,8 @@ impl<R: Runtime> SamSession<R> {
                 datagram_tx,
                 options.clone(),
                 *signing_key.clone(),
+                session_kind,
+                version,
             ),
             dest: dest.clone(),
             destination: session_destination,
@@ -290,9 +326,16 @@ impl<R: Runtime> SamSession<R> {
                     sub_sessions: HashMap::new(),
                 },
             },
+            from_port,
+            to_port,
+            protocol,
             signing_key: *signing_key.clone(),
             socket: Some(socket),
-            stream_manager: StreamManager::new(dest, *signing_key),
+            stream_manager: StreamManager::new(
+                dest,
+                *signing_key,
+                matches!(version, SamVersion::V32 | SamVersion::V33),
+            ),
             sub_session_tx,
             waker: None,
         }
@@ -306,8 +349,13 @@ impl<R: Runtime> SamSession<R> {
         &mut self,
         destination_id: DestinationId,
         socket: Box<SamSocket<R>>,
-        options: HashMap<String, String>,
+        mut options: HashMap<String, String>,
     ) {
+        options
+            .entry("FROM_PORT".to_string())
+            .or_insert_with(|| self.from_port.to_string());
+        options.entry("TO_PORT".to_string()).or_insert_with(|| self.to_port.to_string());
+
         let handle = self.destination.routing_path_handle(destination_id.clone());
         let (stream_id, packet, delivery_style, src_port, dst_port) = self
             .stream_manager
@@ -515,7 +563,7 @@ impl<R: Runtime> SamSession<R> {
         session_id: Arc<str>,
         options: Option<Mapping>,
     ) {
-        if !self.session_kind.supports_datagrams(&session_id) {
+        let Some(kind) = self.session_kind.datagram_kind(&session_id) else {
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = %self.session_id,
@@ -523,7 +571,7 @@ impl<R: Runtime> SamSession<R> {
                 "session style doesn't support datagrams",
             );
             return;
-        }
+        };
 
         tracing::info!(
             target: LOG_TARGET,
@@ -532,24 +580,47 @@ impl<R: Runtime> SamSession<R> {
             style = ?self.session_kind,
             "send datagram",
         );
+
         let destination_id = destination.id();
-        let protocol = self.session_kind.as_protocol(&session_id);
+        let protocol = if core::matches!(kind, SessionKind::Anonymous) {
+            datagram_option_u8(&options, "PROTOCOL").unwrap_or_else(|| {
+                if core::matches!(self.session_kind, SamSessionKind::Primary { .. }) {
+                    Protocol::Anonymous.as_u8()
+                } else {
+                    self.protocol
+                }
+            })
+        } else {
+            self.session_kind.as_protocol(&session_id)
+        };
+        let from_port = datagram_option_u16(&options, "FROM_PORT").unwrap_or(self.from_port);
+        let to_port = datagram_option_u16(&options, "TO_PORT").unwrap_or(self.to_port);
+
+        let datagram = match kind {
+            SessionKind::Datagram => self.datagram_manager.make_datagram(datagram),
+            SessionKind::Datagram2 => self.datagram_manager.make_datagram2(
+                datagram,
+                &Sha256::new().update(&*destination).finalize(),
+                None,
+            ),
+            SessionKind::Anonymous => self.datagram_manager.make_anonymous(datagram),
+            _ => unreachable!(),
+        };
+
+        let pending = PendingDatagram {
+            protocol,
+            from_port,
+            to_port,
+            datagram: datagram.to_vec(),
+        };
 
         match self.destination.query_lease_set(&destination_id) {
             LeaseSetStatus::Found => {
-                let datagram = match protocol {
-                    Protocol::Anonymous => self.datagram_manager.make_anonymous(datagram),
-                    Protocol::Datagram => self.datagram_manager.make_datagram(datagram),
-                    Protocol::Datagram2 => self.datagram_manager.make_datagram2(
-                        datagram,
-                        &Sha256::new().update(&*destination).finalize(),
-                        options,
-                    ),
-                    Protocol::Streaming => unreachable!(),
-                };
-
-                if let Some(message) =
-                    I2cpPayloadBuilder::<R>::new(&datagram).with_protocol(protocol).build()
+                if let Some(message) = I2cpPayloadBuilder::<R>::new(&pending.datagram)
+                    .with_protocol(pending.protocol)
+                    .with_source_port(pending.from_port)
+                    .with_destination_port(pending.to_port)
+                    .build()
                 {
                     if let Err(error) = self
                         .destination
@@ -576,16 +647,16 @@ impl<R: Runtime> SamSession<R> {
                 match self.pending_outbound.get_mut(&destination_id) {
                     Some(PendingSession { datagrams, .. }) => match datagrams {
                         None => {
-                            *datagrams = Some((destination, vec![(protocol, datagram, options)]));
+                            *datagrams = Some((destination, vec![pending]));
                         }
-                        Some((_, datagrams)) => datagrams.push((protocol, datagram, options)),
+                        Some((_, datagrams)) => datagrams.push(pending),
                     },
                     None => {
                         self.pending_outbound.insert(
                             destination_id,
                             PendingSession {
                                 streams: Vec::new(),
-                                datagrams: Some((destination, vec![(protocol, datagram, options)])),
+                                datagrams: Some((destination, vec![pending])),
                             },
                         );
                     }
@@ -602,16 +673,16 @@ impl<R: Runtime> SamSession<R> {
                 match self.pending_outbound.get_mut(&destination_id) {
                     Some(PendingSession { datagrams, .. }) => match datagrams {
                         None => {
-                            *datagrams = Some((destination, vec![(protocol, datagram, options)]));
+                            *datagrams = Some((destination, vec![pending]));
                         }
-                        Some((_, datagrams)) => datagrams.push((protocol, datagram, options)),
+                        Some((_, datagrams)) => datagrams.push(pending),
                     },
                     None => {
                         self.pending_outbound.insert(
                             destination_id,
                             PendingSession {
                                 streams: Vec::new(),
-                                datagrams: Some((destination, vec![(protocol, datagram, options)])),
+                                datagrams: Some((destination, vec![pending])),
                             },
                         );
                     }
@@ -658,20 +729,12 @@ impl<R: Runtime> SamSession<R> {
             });
 
             if let Some((destination, datagrams)) = datagrams {
-                datagrams.into_iter().for_each(|(protocol, datagram, options)| {
-                    let datagram = match protocol {
-                        Protocol::Anonymous => self.datagram_manager.make_anonymous(datagram),
-                        Protocol::Datagram => self.datagram_manager.make_datagram(datagram),
-                        Protocol::Datagram2 => self.datagram_manager.make_datagram2(
-                            datagram,
-                            &Sha256::new().update(&*destination).finalize(),
-                            options,
-                        ),
-                        Protocol::Streaming => unreachable!(),
-                    };
-
-                    if let Some(message) =
-                        I2cpPayloadBuilder::<R>::new(&datagram).with_protocol(protocol).build()
+                datagrams.into_iter().for_each(|pending| {
+                    if let Some(message) = I2cpPayloadBuilder::<R>::new(&pending.datagram)
+                        .with_protocol(pending.protocol)
+                        .with_source_port(pending.from_port)
+                        .with_destination_port(pending.to_port)
+                        .build()
                     {
                         if let Err(error) = self.destination.send_message(
                             DeliveryStyle::Unspecified {
@@ -853,27 +916,24 @@ impl<R: Runtime> SamSession<R> {
                         "handle protocol payload",
                     );
 
-                    match payload.protocol {
-                        Protocol::Streaming => {
-                            if let Err(error) = self.stream_manager.on_packet(payload) {
-                                tracing::warn!(
-                                    target: LOG_TARGET,
-                                    session_id = ?self.session_id,
-                                    ?error,
-                                    "failed to handle streaming protocol packet",
-                                );
-                            }
+                    let protocol = payload.protocol;
+                    if protocol == Protocol::Streaming.as_u8() {
+                        if let Err(error) = self.stream_manager.on_packet(payload) {
+                            tracing::warn!(
+                                target: LOG_TARGET,
+                                session_id = ?self.session_id,
+                                ?error,
+                                "failed to handle streaming protocol packet",
+                            );
                         }
-                        protocol =>
-                            if let Err(error) = self.datagram_manager.on_datagram(payload) {
-                                tracing::warn!(
-                                    target: LOG_TARGET,
-                                    session_id = ?self.session_id,
-                                    ?protocol,
-                                    ?error,
-                                    "failed to handle datagram",
-                                );
-                            },
+                    } else if let Err(error) = self.datagram_manager.on_datagram(payload) {
+                        tracing::warn!(
+                            target: LOG_TARGET,
+                            session_id = ?self.session_id,
+                            ?protocol,
+                            ?error,
+                            "failed to handle datagram",
+                        );
                     }
                 }
                 None => tracing::warn!(
@@ -1111,7 +1171,7 @@ impl<R: Runtime> SamSession<R> {
             session_kind,
             SessionKind::Datagram | SessionKind::Anonymous | SessionKind::Datagram2
         ) {
-            if let Err(()) = self.datagram_manager.add_listener(options) {
+            if let Err(()) = self.datagram_manager.add_listener(session_kind, &options) {
                 return b"SESSION STATUS RESULT=I2P_ERROR MESSAGE=\"invalid datagram configuration\"\n".to_vec();
             }
         }
@@ -1304,10 +1364,12 @@ impl<R: Runtime> Future for SamSession<R> {
             match self.destination.poll_next_unpin(cx) {
                 Poll::Pending => break,
                 Poll::Ready(None) => return Poll::Ready(Arc::clone(&self.session_id)),
-                Poll::Ready(Some(DestinationEvent::Messages { messages })) =>
-                    self.on_inbound_message(messages),
-                Poll::Ready(Some(DestinationEvent::LeaseSetFound { destination_id })) =>
-                    self.on_lease_set_found(destination_id),
+                Poll::Ready(Some(DestinationEvent::Messages { messages })) => {
+                    self.on_inbound_message(messages)
+                }
+                Poll::Ready(Some(DestinationEvent::LeaseSetFound { destination_id })) => {
+                    self.on_lease_set_found(destination_id)
+                }
                 Poll::Ready(Some(DestinationEvent::LeaseSetNotFound {
                     destination_id,
                     error,
@@ -1488,6 +1550,7 @@ mod tests {
                 socket,
                 sub_session_tx: Some(sub_tx),
                 tunnel_pool_handle,
+                version: SamVersion::V32,
             }),
             TestSessionContext {
                 client_socket,

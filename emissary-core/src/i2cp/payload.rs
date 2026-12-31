@@ -16,7 +16,7 @@
 // FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 // DEALINGS IN THE SOFTWARE.
 
-use crate::{protocol::Protocol, runtime::Runtime};
+use crate::runtime::Runtime;
 
 use alloc::vec::Vec;
 use core::marker::PhantomData;
@@ -31,8 +31,8 @@ pub struct I2cpPayloadBuilder<'a, R: Runtime> {
     /// Payload.
     payload: &'a [u8],
 
-    /// Protocol.
-    protocol: Option<Protocol>,
+    /// I2CP protocol byte.
+    protocol: Option<u8>,
 
     /// Source port.
     src_port: u16,
@@ -72,8 +72,8 @@ impl<'a, R: Runtime> I2cpPayloadBuilder<'a, R> {
     }
 
     /// Specify protocol.
-    pub fn with_protocol(mut self, protocol: Protocol) -> Self {
-        self.protocol = Some(protocol);
+    pub fn with_protocol(mut self, protocol: impl Into<u8>) -> Self {
+        self.protocol = Some(protocol.into());
         self
     }
 
@@ -82,7 +82,7 @@ impl<'a, R: Runtime> I2cpPayloadBuilder<'a, R> {
         R::gzip_compress(self.payload).map(|mut compressed| {
             compressed[4..6].copy_from_slice(&self.src_port.to_be_bytes());
             compressed[6..8].copy_from_slice(&self.dst_port.to_be_bytes());
-            compressed[9] = self.protocol.take().expect("protocol to exist").as_u8();
+            compressed[9] = self.protocol.take().expect("protocol to exist");
 
             compressed
         })
@@ -99,8 +99,8 @@ pub struct I2cpPayload {
     /// Decompressed payload.
     pub payload: Vec<u8>,
 
-    /// Protocol.
-    pub protocol: Protocol,
+    /// I2CP protocol byte.
+    pub protocol: u8,
 
     /// Source port.
     pub src_port: u16,
@@ -122,7 +122,7 @@ impl I2cpPayload {
         Some(Self {
             src_port: u16::from_be_bytes(src_port),
             dst_port: u16::from_be_bytes(dst_port),
-            protocol: Protocol::from_u8(protocol)?,
+            protocol,
             payload: R::gzip_decompress(&payload)?,
         })
     }
@@ -136,8 +136,8 @@ pub struct I2cpParameters {
     /// Destination port.
     pub dst_port: u16,
 
-    /// Protocol.
-    pub protocol: Protocol,
+    /// I2CP protocol byte.
+    pub protocol: u8,
 
     /// Source port.
     pub src_port: u16,
@@ -154,7 +154,7 @@ impl I2cpParameters {
         // and slices taken of the payload are of correct size for a `u16`
         let src_port = TryInto::<[u8; 2]>::try_into(&payload.as_ref()[4..6]).expect("to succeed");
         let dst_port = TryInto::<[u8; 2]>::try_into(&payload.as_ref()[6..8]).expect("to succeed");
-        let protocol = Protocol::from_u8(payload.as_ref()[9])?;
+        let protocol = payload.as_ref()[9];
 
         Some(Self {
             dst_port: u16::from_be_bytes(dst_port),
@@ -167,7 +167,10 @@ impl I2cpParameters {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::{mock::MockRuntime, Runtime};
+    use crate::{
+        protocol::Protocol,
+        runtime::{mock::MockRuntime, Runtime},
+    };
 
     #[test]
     fn compress_and_decompress() {
@@ -196,12 +199,12 @@ mod tests {
 
         assert_eq!(dst_port, 0u16);
         assert_eq!(src_port, 13u16);
-        assert_eq!(protocol, Protocol::Streaming);
+        assert_eq!(protocol, Protocol::Streaming.as_u8());
         assert_eq!(payload, "hello, world".as_bytes());
     }
 
     #[test]
-    fn invalid_protocol() {
+    fn raw_protocol_is_preserved() {
         let payload = "hello, world".as_bytes();
 
         let mut compressed = I2cpPayloadBuilder::<MockRuntime>::new(&payload)
@@ -212,8 +215,19 @@ mod tests {
 
         compressed[9] = 0xaa;
 
-        assert!(I2cpPayload::decompress::<MockRuntime>(&compressed).is_none());
-        assert!(I2cpParameters::new(&compressed).is_none());
+        let Some(payload) = I2cpPayload::decompress::<MockRuntime>(&compressed) else {
+            panic!("invalid data");
+        };
+
+        assert_eq!(payload.protocol, 0xaa);
+        assert_eq!(
+            I2cpParameters::new(&compressed),
+            Some(I2cpParameters {
+                dst_port: 0,
+                protocol: 0xaa,
+                src_port: 13,
+            })
+        );
     }
 
     #[test]
@@ -232,7 +246,7 @@ mod tests {
             Some(I2cpParameters {
                 dst_port: 37,
                 src_port: 13,
-                protocol: Protocol::Anonymous
+                protocol: Protocol::Anonymous.as_u8()
             })
         );
     }

@@ -23,6 +23,7 @@ use crate::{
     primitives::{DatagramFlags, Destination, Mapping, OfflineSignature},
     protocol::Protocol,
     runtime::Runtime,
+    sam::parser::{SamVersion, SessionKind},
 };
 
 use bytes::{BufMut, Bytes, BytesMut};
@@ -30,11 +31,30 @@ use hashbrown::HashMap;
 use nom::bytes::complete::take;
 use thingbuf::mpsc::Sender;
 
-use alloc::{borrow::Cow, format, string::String, vec::Vec};
+use alloc::{borrow::Cow, format, vec::Vec};
 use core::marker::PhantomData;
 
 /// Logging target for the file.
 const LOG_TARGET: &str = "emissary::datagram";
+
+/// Datagram listener.
+#[derive(Debug, Clone)]
+struct DatagramListener {
+    /// Session kind which determines how the received payload is framed for the client.
+    kind: SessionKind,
+
+    /// I2CP protocol number. `0` means any protocol.
+    protocol: u8,
+
+    /// Local destination port. `0` means any port.
+    port: u16,
+
+    /// Client UDP port to which received datagrams are forwarded.
+    udp_port: u16,
+
+    /// Whether raw datagrams are prefixed with protocol and port information.
+    header: bool,
+}
 
 /// Datagram manager.
 pub struct DatagramManager<R: Runtime> {
@@ -47,8 +67,11 @@ pub struct DatagramManager<R: Runtime> {
     /// Local destination SHA256 hash.
     destination_hash: [u8; 32],
 
-    /// Listeners.
-    listeners: HashMap<u16, u16>,
+    /// Listeners keyed by `(protocol, destination port)`.
+    listeners: HashMap<(u8, u16), DatagramListener>,
+
+    /// Whether the negotiated SAM version includes port information in forwarded datagrams.
+    send_ports: bool,
 
     /// Signing key.
     signing_key: SigningPrivateKey,
@@ -64,23 +87,115 @@ impl<R: Runtime> DatagramManager<R> {
         datagram_tx: Sender<(u16, Vec<u8>)>,
         options: HashMap<String, String>,
         signing_key: SigningPrivateKey,
+        kind: SessionKind,
+        version: SamVersion,
     ) -> Self {
-        Self {
+        let send_ports = matches!(version, SamVersion::V32 | SamVersion::V33);
+        let mut manager = Self {
             destination_hash: Sha256::new().update(&*destination).finalize_new(),
             datagram_tx,
             destination,
-            listeners: {
-                let port = options.get("PORT").and_then(|port| port.parse::<u16>().ok());
-                let dst_port = options.get("FROM_PORT").and_then(|port| port.parse::<u16>().ok());
-
-                // `port` may not exist if `DatagramManager` is owned by a primary session
-                port.map_or_else(HashMap::new, |port| {
-                    HashMap::from_iter([(dst_port.unwrap_or(0), port)])
-                })
-            },
+            listeners: HashMap::new(),
+            send_ports,
             signing_key,
             _runtime: Default::default(),
+        };
+
+        if !core::matches!(kind, SessionKind::Primary | SessionKind::Stream)
+            && options.contains_key("PORT")
+        {
+            if let Ok(listener) = Self::parse_listener(kind, &options, send_ports, false) {
+                manager.listeners.insert((listener.protocol, listener.port), listener);
+            }
         }
+
+        manager
+    }
+
+    /// Parse a listener from session options.
+    fn parse_listener(
+        kind: SessionKind,
+        options: &HashMap<String, String>,
+        send_ports: bool,
+        sub_session: bool,
+    ) -> Result<DatagramListener, ()> {
+        let udp_port = options
+            .get("PORT")
+            .ok_or(())
+            .and_then(|port| port.parse::<u16>().map_err(|_| ()))?;
+
+        let (protocol, port) = match kind {
+            SessionKind::Datagram => (
+                Protocol::Datagram.as_u8(),
+                if sub_session {
+                    Self::parse_port(options, "LISTEN_PORT")
+                        .or_else(|| Self::parse_port(options, "FROM_PORT"))
+                        .unwrap_or(0)
+                } else {
+                    0
+                },
+            ),
+            SessionKind::Datagram2 => (
+                Protocol::Datagram2.as_u8(),
+                if sub_session {
+                    Self::parse_port(options, "LISTEN_PORT")
+                        .or_else(|| Self::parse_port(options, "FROM_PORT"))
+                        .unwrap_or(0)
+                } else {
+                    0
+                },
+            ),
+            SessionKind::Anonymous => {
+                let protocol = if sub_session {
+                    options
+                        .get("LISTEN_PROTOCOL")
+                        .or_else(|| options.get("PROTOCOL"))
+                        .map(|protocol| protocol.parse::<u8>().map_err(|_| ()))
+                        .transpose()?
+                        .unwrap_or(Protocol::Anonymous.as_u8())
+                } else {
+                    0
+                };
+
+                let port = if sub_session {
+                    Self::parse_port(options, "LISTEN_PORT")
+                        .or_else(|| Self::parse_port(options, "FROM_PORT"))
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+
+                (protocol, port)
+            }
+            _ => return Err(()),
+        };
+
+        let header = send_ports
+            && options
+                .get("HEADER")
+                .is_some_and(|value| value.parse::<bool>().unwrap_or(false));
+
+        Ok(DatagramListener {
+            kind,
+            protocol,
+            port,
+            udp_port,
+            header,
+        })
+    }
+
+    /// Parse an optional `u16` option.
+    fn parse_port(options: &HashMap<String, String>, key: &str) -> Option<u16> {
+        options.get(key).and_then(|port| port.parse::<u16>().ok())
+    }
+
+    /// Find the most specific listener for an incoming datagram.
+    fn find_listener(&self, protocol: u8, port: u16) -> Option<&DatagramListener> {
+        self.listeners
+            .get(&(protocol, port))
+            .or_else(|| (port != 0).then(|| self.listeners.get(&(protocol, 0))).flatten())
+            .or_else(|| (protocol != 0).then(|| self.listeners.get(&(0, port))).flatten())
+            .or_else(|| (protocol != 0 && port != 0).then(|| self.listeners.get(&(0, 0))).flatten())
     }
 
     /// Make anonymous datagram.
@@ -154,17 +269,24 @@ impl<R: Runtime> DatagramManager<R> {
             src_port,
         } = payload;
 
-        let Some(port) = self.listeners.get(&dst_port) else {
+        if protocol == Protocol::Streaming.as_u8() {
+            return Err(Error::InvalidState);
+        }
+
+        let Some(listener) = self.find_listener(protocol, dst_port) else {
             tracing::warn!(
                 target: LOG_TARGET,
+                ?protocol,
                 ?dst_port,
-                "no datagram listener for destination port",
+                "no datagram listener for protocol and destination port",
             );
             return Err(Error::InvalidState);
         };
 
-        match protocol {
-            Protocol::Datagram => {
+        let udp_port = listener.udp_port;
+
+        let out = match listener.kind {
+            SessionKind::Datagram => {
                 let (rest, destination) =
                     Destination::parse_frame(&payload).map_err(|_| Error::InvalidData)?;
                 let (rest, signature) =
@@ -176,22 +298,27 @@ impl<R: Runtime> DatagramManager<R> {
                     verifying_key => verifying_key.verify(rest, signature)?,
                 }
 
-                let info = format!(
-                    "{} FROM_PORT={src_port} TO_PORT={dst_port}\n",
-                    base64_encode(&*destination)
-                );
-
-                let info = info.as_bytes();
+                let info = if self.send_ports {
+                    format!(
+                        "{} FROM_PORT={src_port} TO_PORT={dst_port}
+",
+                        base64_encode(&*destination)
+                    )
+                } else {
+                    format!(
+                        "{}
+",
+                        base64_encode(&*destination)
+                    )
+                };
 
                 let mut out = BytesMut::with_capacity(info.len() + rest.len());
-                out.put_slice(info);
+                out.put_slice(info.as_bytes());
                 out.put_slice(rest);
 
-                let _ = self.datagram_tx.try_send((*port, out.to_vec()));
-
-                Ok(())
+                out.to_vec()
             }
-            Protocol::Datagram2 => {
+            SessionKind::Datagram2 => {
                 let (rest, destination) =
                     Destination::parse_frame(&payload).map_err(|_| Error::InvalidData)?;
 
@@ -239,75 +366,71 @@ impl<R: Runtime> DatagramManager<R> {
 
                 out.clear();
 
-                let info = format!(
-                    "{} FROM_PORT={src_port} TO_PORT={dst_port}\n",
-                    base64_encode(&*destination)
-                );
+                let info = if self.send_ports {
+                    format!(
+                        "{} FROM_PORT={src_port} TO_PORT={dst_port}
+",
+                        base64_encode(&*destination)
+                    )
+                } else {
+                    format!(
+                        "{}
+",
+                        base64_encode(&*destination)
+                    )
+                };
 
-                let info = info.as_bytes();
-
-                out.put_slice(info);
+                out.put_slice(info.as_bytes());
                 out.put_slice(payload);
 
-                let _ = self.datagram_tx.try_send((*port, out.to_vec()));
-
-                Ok(())
+                out.to_vec()
             }
-            Protocol::Anonymous => {
-                let _ = self.datagram_tx.try_send((*port, payload));
+            SessionKind::Anonymous => {
+                let mut out = BytesMut::new();
 
-                Ok(())
+                if listener.header {
+                    let info = format!(
+                        "PROTOCOL={protocol} FROM_PORT={src_port} TO_PORT={dst_port}
+"
+                    );
+                    out.put_slice(info.as_bytes());
+                }
+
+                out.put_slice(&payload);
+                out.to_vec()
             }
-            Protocol::Streaming => unreachable!(),
-        }
+            _ => return Err(Error::InvalidState),
+        };
+
+        let _ = self.datagram_tx.try_send((udp_port, out));
+        Ok(())
     }
 
-    /// Attempt add datagram listener.
+    /// Attempt to add a datagram listener for a sub-session.
     ///
-    /// The SAMv3 `PORT` and `FROM_PORT` are parsed from `options` and if a listener for the same
-    /// port already exists in [`DatagramManager`], the listener is not added to the set of
-    /// listeners and `Err(())` is returned.
-    ///
-    /// If `PORT` doesn't exist in `options`, `Err(())` is return and if `FROM_PORT` is not
-    /// specified in `options`, it defaults to `0`.
-    pub fn add_listener(&mut self, options: HashMap<String, String>) -> Result<(), ()> {
-        let dst_port = options
-            .get("FROM_PORT")
-            .and_then(|port| port.parse::<u16>().ok())
-            .unwrap_or(0u16);
-        let port = options.get("PORT").ok_or_else(|| {
-            tracing::warn!(
-                target: LOG_TARGET,
-                ?options,
-                "tried to register datagram listener without specifying `PORT`",
-            );
-        })?;
+    /// The listener is keyed by its `(protocol, listen port)` pair. An existing listener with the
+    /// same pair is rejected.
+    pub fn add_listener(
+        &mut self,
+        kind: SessionKind,
+        options: &HashMap<String, String>,
+    ) -> Result<(), ()> {
+        let listener = Self::parse_listener(kind, options, self.send_ports, true)?;
 
-        if let Some(port) = self.listeners.get(&dst_port) {
+        if self.listeners.contains_key(&(listener.protocol, listener.port)) {
+            let protocol = listener.protocol;
+            let port = listener.port;
             tracing::warn!(
                 target: LOG_TARGET,
+                ?protocol,
                 ?port,
-                ?dst_port,
-                "listener for the specified destination port already exists",
+                "listener for the specified protocol and destination port already exists",
             );
             return Err(());
         }
 
-        match port.parse::<u16>() {
-            Err(error) => {
-                tracing::warn!(
-                    target: LOG_TARGET,
-                    ?port,
-                    ?error,
-                    "invalid `PORT` for datagram listener",
-                );
-                Err(())
-            }
-            Ok(port) => {
-                self.listeners.insert(dst_port, port);
-                Ok(())
-            }
-        }
+        self.listeners.insert((listener.protocol, listener.port), listener);
+        Ok(())
     }
 }
 
@@ -317,62 +440,84 @@ mod tests {
     use crate::runtime::mock::MockRuntime;
     use thingbuf::mpsc::channel;
 
-    #[test]
-    fn create_datagram_session() {
+    fn manager(
+        kind: SessionKind,
+        options: HashMap<String, String>,
+    ) -> (
+        DatagramManager<MockRuntime>,
+        thingbuf::mpsc::Receiver<(u16, Vec<u8>)>,
+    ) {
         let (destination, signing_key) = Destination::random();
-        let (tx, _rx) = channel(16);
+        let (tx, rx) = channel(16);
 
-        let manager = DatagramManager::<MockRuntime>::new(
-            destination,
-            tx,
-            HashMap::from_iter([("PORT".to_string(), "8888".to_string())]),
-            signing_key,
-        );
-
-        assert_eq!(manager.listeners.get(&0), Some(&8888));
+        (
+            DatagramManager::<MockRuntime>::new(
+                destination,
+                tx,
+                options,
+                signing_key,
+                kind,
+                SamVersion::V32,
+            ),
+            rx,
+        )
     }
 
     #[test]
-    fn create_datagram_session_with_dst_port() {
-        let (destination, signing_key) = Destination::random();
-        let (tx, _rx) = channel(16);
+    fn create_datagram_session() {
+        let (manager, _rx) = manager(
+            SessionKind::Datagram,
+            HashMap::from_iter([("PORT".to_string(), "8888".to_string())]),
+        );
 
-        let manager = DatagramManager::<MockRuntime>::new(
-            destination,
-            tx,
+        let listener = manager.listeners.get(&(17, 0)).unwrap();
+        assert_eq!(listener.udp_port, 8888);
+        assert_eq!(listener.protocol, 17);
+        assert_eq!(listener.port, 0);
+    }
+
+    #[test]
+    fn create_datagram_session_ignores_from_port_for_listener() {
+        let (manager, _rx) = manager(
+            SessionKind::Datagram,
             HashMap::from_iter([
                 ("PORT".to_string(), "1337".to_string()),
                 ("FROM_PORT".to_string(), "8889".to_string()),
             ]),
-            signing_key,
         );
 
-        assert_eq!(manager.listeners.get(&8889), Some(&1337));
+        let listener = manager.listeners.get(&(17, 0)).unwrap();
+        assert_eq!(listener.udp_port, 1337);
+    }
+
+    #[test]
+    fn create_raw_session_listens_on_any_protocol() {
+        let (manager, _rx) = manager(
+            SessionKind::Anonymous,
+            HashMap::from_iter([
+                ("PORT".to_string(), "1337".to_string()),
+                ("PROTOCOL".to_string(), "222".to_string()),
+            ]),
+        );
+
+        let listener = manager.listeners.get(&(0, 0)).unwrap();
+        assert_eq!(listener.udp_port, 1337);
     }
 
     #[test]
     fn create_primary_session() {
-        let (destination, signing_key) = Destination::random();
-        let (tx, _rx) = channel(16);
-
-        let manager =
-            DatagramManager::<MockRuntime>::new(destination, tx, HashMap::new(), signing_key);
-
+        let (manager, _rx) = manager(SessionKind::Primary, HashMap::new());
         assert!(manager.listeners.is_empty());
     }
 
     #[test]
     fn receive_datagram_on_non_existent_port() {
-        let (destination, signing_key) = Destination::random();
-        let (tx, _rx) = channel(16);
-
-        let manager =
-            DatagramManager::<MockRuntime>::new(destination, tx, HashMap::new(), signing_key);
+        let (manager, _rx) = manager(SessionKind::Datagram, HashMap::new());
 
         match manager.on_datagram(I2cpPayload {
             dst_port: 0,
             payload: vec![1, 3, 3, 7],
-            protocol: Protocol::Datagram,
+            protocol: Protocol::Datagram.as_u8(),
             src_port: 0,
         }) {
             Err(Error::InvalidState) => {}
@@ -382,105 +527,206 @@ mod tests {
 
     #[test]
     fn add_listener() {
-        let (destination, signing_key) = Destination::random();
-        let (tx, _rx) = channel(16);
-
-        let mut manager =
-            DatagramManager::<MockRuntime>::new(destination, tx, HashMap::new(), signing_key);
+        let (mut manager, _rx) = manager(SessionKind::Primary, HashMap::new());
 
         assert!(manager
-            .add_listener(HashMap::from_iter([
-                ("PORT".to_string(), "2048".to_string()),
-                ("FROM_PORT".to_string(), "7777".to_string()),
-            ]))
+            .add_listener(
+                SessionKind::Datagram,
+                &HashMap::from_iter([
+                    ("PORT".to_string(), "2048".to_string()),
+                    ("LISTEN_PORT".to_string(), "7777".to_string()),
+                ]),
+            )
             .is_ok());
-        assert_eq!(manager.listeners.get(&7777), Some(&2048));
+        assert_eq!(manager.listeners.get(&(17, 7777)).unwrap().udp_port, 2048);
     }
 
     #[test]
     fn add_listener_with_default_port() {
-        let (destination, signing_key) = Destination::random();
-        let (tx, _rx) = channel(16);
-
-        let mut manager =
-            DatagramManager::<MockRuntime>::new(destination, tx, HashMap::new(), signing_key);
+        let (mut manager, _rx) = manager(SessionKind::Primary, HashMap::new());
 
         assert!(manager
-            .add_listener(HashMap::from_iter([(
-                "PORT".to_string(),
-                "2048".to_string()
-            ),]))
+            .add_listener(
+                SessionKind::Datagram,
+                &HashMap::from_iter([("PORT".to_string(), "2048".to_string())]),
+            )
             .is_ok());
-        assert_eq!(manager.listeners.get(&0), Some(&2048));
+        assert_eq!(manager.listeners.get(&(17, 0)).unwrap().udp_port, 2048);
     }
 
     #[test]
     fn add_listener_invalid_port() {
-        let (destination, signing_key) = Destination::random();
-        let (tx, _rx) = channel(16);
-
-        let mut manager =
-            DatagramManager::<MockRuntime>::new(destination, tx, HashMap::new(), signing_key);
+        let (mut manager, _rx) = manager(SessionKind::Primary, HashMap::new());
 
         assert!(manager
-            .add_listener(HashMap::from_iter([(
-                "PORT".to_string(),
-                "hello, world".to_string()
-            ),]))
+            .add_listener(
+                SessionKind::Datagram,
+                &HashMap::from_iter([("PORT".to_string(), "hello, world".to_string())]),
+            )
             .is_err());
     }
 
     #[test]
     fn add_listener_port_missing() {
-        let (destination, signing_key) = Destination::random();
-        let (tx, _rx) = channel(16);
-
-        let mut manager =
-            DatagramManager::<MockRuntime>::new(destination, tx, HashMap::new(), signing_key);
+        let (mut manager, _rx) = manager(SessionKind::Primary, HashMap::new());
 
         assert!(manager
-            .add_listener(HashMap::from_iter([(
-                "FROM_PORT".to_string(),
-                "1337".to_string()
-            ),]))
+            .add_listener(
+                SessionKind::Datagram,
+                &HashMap::from_iter([("FROM_PORT".to_string(), "1337".to_string())]),
+            )
             .is_err());
     }
 
     #[test]
     fn add_listener_invalid_src_port() {
-        let (destination, signing_key) = Destination::random();
-        let (tx, _rx) = channel(16);
-
-        let mut manager =
-            DatagramManager::<MockRuntime>::new(destination, tx, HashMap::new(), signing_key);
+        let (mut manager, _rx) = manager(SessionKind::Primary, HashMap::new());
 
         assert!(manager
-            .add_listener(HashMap::from_iter([
-                ("PORT".to_string(), "2048".to_string()),
-                ("FROM_PORT".to_string(), "hello, world".to_string()),
-            ]))
+            .add_listener(
+                SessionKind::Datagram,
+                &HashMap::from_iter([
+                    ("PORT".to_string(), "2048".to_string()),
+                    ("FROM_PORT".to_string(), "hello, world".to_string()),
+                ]),
+            )
             .is_ok());
     }
 
     #[test]
-    fn add_listener_src_port_already_taken() {
-        let (destination, signing_key) = Destination::random();
-        let (tx, _rx) = channel(16);
+    fn add_listener_same_pair_already_taken() {
+        let (mut manager, _rx) = manager(SessionKind::Primary, HashMap::new());
+        assert!(manager
+            .add_listener(
+                SessionKind::Datagram,
+                &HashMap::from_iter([("PORT".to_string(), "1337".to_string())]),
+            )
+            .is_ok());
 
+        assert!(manager
+            .add_listener(
+                SessionKind::Datagram,
+                &HashMap::from_iter([("PORT".to_string(), "2048".to_string())]),
+            )
+            .is_err());
+        assert_eq!(manager.listeners.get(&(17, 0)).unwrap().udp_port, 1337);
+    }
+
+    #[test]
+    fn same_port_different_protocol_is_allowed() {
+        let (mut manager, _rx) = manager(SessionKind::Primary, HashMap::new());
+
+        assert!(manager
+            .add_listener(
+                SessionKind::Datagram,
+                &HashMap::from_iter([("PORT".to_string(), "1337".to_string())]),
+            )
+            .is_ok());
+        assert!(manager
+            .add_listener(
+                SessionKind::Anonymous,
+                &HashMap::from_iter([
+                    ("PORT".to_string(), "2048".to_string()),
+                    ("LISTEN_PROTOCOL".to_string(), "18".to_string()),
+                ]),
+            )
+            .is_ok());
+        assert_eq!(manager.listeners.len(), 2);
+    }
+
+    #[test]
+    fn raw_listener_prefixes_protocol_and_ports() {
+        let (mut manager, mut rx) = manager(SessionKind::Primary, HashMap::new());
+        assert!(manager
+            .add_listener(
+                SessionKind::Anonymous,
+                &HashMap::from_iter([
+                    ("PORT".to_string(), "2048".to_string()),
+                    ("LISTEN_PROTOCOL".to_string(), "0".to_string()),
+                    ("LISTEN_PORT".to_string(), "0".to_string()),
+                    ("HEADER".to_string(), "true".to_string()),
+                ]),
+            )
+            .is_ok());
+
+        assert!(manager
+            .on_datagram(I2cpPayload {
+                dst_port: 7,
+                payload: b"hello".to_vec(),
+                protocol: 222,
+                src_port: 5,
+            })
+            .is_ok());
+
+        let (port, datagram) = rx.try_recv().unwrap();
+        assert_eq!(port, 2048);
+        assert_eq!(datagram, b"PROTOCOL=222 FROM_PORT=5 TO_PORT=7\nhello");
+    }
+
+    #[test]
+    fn sam_3_1_datagram_omits_port_fields() {
+        let (destination, signing_key) = Destination::random();
+        let (tx, mut rx) = channel(16);
         let mut manager = DatagramManager::<MockRuntime>::new(
             destination,
             tx,
-            HashMap::from_iter([("PORT".to_string(), "1337".to_string())]),
+            HashMap::new(),
             signing_key,
+            SessionKind::Primary,
+            SamVersion::V31,
         );
-        assert_eq!(manager.listeners.get(&0), Some(&1337));
 
         assert!(manager
-            .add_listener(HashMap::from_iter([(
-                "PORT".to_string(),
-                "2048".to_string()
-            ),]))
-            .is_err());
-        assert_eq!(manager.listeners.get(&0), Some(&1337));
+            .add_listener(
+                SessionKind::Anonymous,
+                &HashMap::from_iter([
+                    ("PORT".to_string(), "2048".to_string()),
+                    ("LISTEN_PROTOCOL".to_string(), "0".to_string()),
+                    ("HEADER".to_string(), "true".to_string()),
+                ]),
+            )
+            .is_ok());
+        assert!(manager
+            .on_datagram(I2cpPayload {
+                dst_port: 7,
+                payload: b"hello".to_vec(),
+                protocol: 222,
+                src_port: 5,
+            })
+            .is_ok());
+
+        let (_, datagram) = rx.try_recv().unwrap();
+        assert_eq!(datagram, b"hello");
+    }
+
+    #[test]
+    fn listener_precedence() {
+        let (mut manager, _rx) = manager(SessionKind::Primary, HashMap::new());
+
+        for (kind, protocol, port) in [
+            (SessionKind::Anonymous, "18", "18"),
+            (SessionKind::Datagram, "17", "17"),
+            (SessionKind::Anonymous, "18", "0"),
+            (SessionKind::Anonymous, "0", "17"),
+            (SessionKind::Anonymous, "0", "0"),
+        ] {
+            let mut options = HashMap::from_iter([("PORT".to_string(), "1000".to_string())]);
+            if kind == SessionKind::Anonymous {
+                options.insert("LISTEN_PROTOCOL".to_string(), protocol.to_string());
+            }
+            options.insert("LISTEN_PORT".to_string(), port.to_string());
+            assert!(manager.add_listener(kind, &options).is_ok());
+        }
+
+        fn id(listener: &DatagramListener) -> (u8, u16) {
+            (listener.protocol, listener.port)
+        }
+
+        assert_eq!(id(manager.find_listener(17, 17).unwrap()), (17, 17));
+        assert_eq!(id(manager.find_listener(222, 17).unwrap()), (0, 17));
+        // protocol 18 matches the protocol+any-port listener before the any-protocol+port one
+        assert_eq!(id(manager.find_listener(18, 17).unwrap()), (18, 0));
+        assert_eq!(id(manager.find_listener(222, 99).unwrap()), (0, 0));
+        assert_eq!(id(manager.find_listener(17, 18).unwrap()), (0, 0));
     }
 }

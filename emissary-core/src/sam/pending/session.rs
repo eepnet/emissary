@@ -24,7 +24,7 @@ use crate::{
     profile::ProfileStorage,
     runtime::{AddressBook, Runtime},
     sam::{
-        parser::{DestinationContext, SessionKind},
+        parser::{DestinationContext, SamVersion, SessionKind},
         socket::SamSocket,
         types::{SamSessionCommand, SamSessionCommandRecycle},
         SubSessionCommand,
@@ -91,6 +91,9 @@ pub struct SamSessionContext<R: Runtime> {
 
     /// Tunnel pool handle.
     pub tunnel_pool_handle: TunnelPoolHandle,
+
+    /// Negotiated SAM version.
+    pub version: SamVersion,
 }
 
 /// Pending SAMv3 sessions.
@@ -145,6 +148,9 @@ pub struct PendingSamSession<R: Runtime> {
     ///
     /// Resolves to a `TunnelPoolHandle` once the pool has been built.
     tunnel_pool_future: BoxFuture<'static, TunnelPoolHandle>,
+
+    /// Negotiated SAM version.
+    version: SamVersion,
 }
 
 impl<R: Runtime> PendingSamSession<R> {
@@ -163,6 +169,7 @@ impl<R: Runtime> PendingSamSession<R> {
         event_handle: EventHandle<R>,
         profile_storage: ProfileStorage<R>,
         sub_session_tx: Option<Sender<SubSessionCommand>>,
+        version: SamVersion,
     ) -> Self {
         Self {
             address_book,
@@ -180,6 +187,7 @@ impl<R: Runtime> PendingSamSession<R> {
             socket,
             sub_session_tx,
             tunnel_pool_future,
+            version,
         }
     }
 
@@ -192,10 +200,11 @@ impl<R: Runtime> PendingSamSession<R> {
     pub async fn run(mut self) -> crate::Result<SamSessionContext<R>> {
         loop {
             match self.netdb_handle.wait_until_ready() {
-                Ok(rx) =>
+                Ok(rx) => {
                     if rx.await.is_ok() {
                         break;
-                    },
+                    }
+                }
                 Err(_) => R::delay(RETRY_DURATION).await,
             }
         }
@@ -278,6 +287,7 @@ impl<R: Runtime> PendingSamSession<R> {
             socket: self.socket,
             sub_session_tx: self.sub_session_tx,
             tunnel_pool_handle,
+            version: self.version,
         })
     }
 }
