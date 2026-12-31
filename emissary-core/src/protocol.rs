@@ -35,16 +35,16 @@ pub enum Protocol {
 
 impl Protocol {
     /// Attempt to convert `protocol` into [`Protocol`].
+    ///
+    /// This only recognizes protocols with SAMv3-specific session styles. RAW datagrams may use
+    /// any protocol number, so callers that forward raw payloads must not reject unknown values.
     pub fn from_u8(protocol: u8) -> Option<Self> {
         match protocol {
             6u8 => Some(Self::Streaming),
             17u8 => Some(Self::Datagram),
             19u8 => Some(Self::Datagram2),
             18u8 => Some(Self::Anonymous),
-            _ => {
-                tracing::warn!(?protocol, "unknown i2cp protocol");
-                None
-            }
+            _ => None,
         }
     }
 
@@ -56,5 +56,18 @@ impl Protocol {
             Self::Datagram2 => 19u8,
             Self::Anonymous => 18u8,
         }
+    }
+}
+
+/// Returns whether `protocol` may be configured as a RAW application protocol.
+///
+/// The SAM specification reserves streaming and datagram protocol numbers from RAW sessions.
+pub const fn is_valid_raw_protocol(protocol: u8) -> bool {
+    !matches!(protocol, 6 | 17 | 19 | 20)
+}
+
+impl From<Protocol> for u8 {
+    fn from(protocol: Protocol) -> Self {
+        protocol.as_u8()
     }
 }

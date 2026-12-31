@@ -2460,11 +2460,8 @@ async fn primary_session_with_repliable_and_anonymous_ssu2() {
     primary_session_with_repliable_and_anonymous(TransportKind::Ssu2).await
 }
 
-// yosemite currently doesn't support specifying datagram options, meaning `FROM_PORT` will always
-// be the default port, meaning two datagrams listeners would be listening to the same port which is
-// not supported by emissary (and by the SAMv3 spec?)
-//
-// this causes the second sub-session to b erejected
+// Datagram and RAW subsessions use different listen protocols, so they may share the same
+// default listen port.
 async fn primary_session_with_repliable_and_anonymous(kind: TransportKind) {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -2521,7 +2518,7 @@ async fn primary_session_with_repliable_and_anonymous(kind: TransportKind) {
     .unwrap()
     .unwrap();
 
-    match tokio::time::timeout(
+    tokio::time::timeout(
         Duration::from_secs(5),
         session2.create_subsession::<Anonymous>(SessionOptions {
             samv3_tcp_port: ports[1].0,
@@ -2530,11 +2527,8 @@ async fn primary_session_with_repliable_and_anonymous(kind: TransportKind) {
         }),
     )
     .await
-    {
-        Err(_) => panic!("unexpected timeout"),
-        Ok(Err(_)) => {}
-        Ok(Ok(_)) => panic!("duplicate session id should've been rejected"),
-    }
+    .expect("no timeout")
+    .expect("to succeed");
 }
 
 #[tokio::test(start_paused = true)]
