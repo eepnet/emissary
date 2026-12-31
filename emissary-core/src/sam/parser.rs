@@ -19,6 +19,7 @@
 use crate::{
     crypto::{base32_decode, base64_decode, SigningPrivateKey},
     primitives::{Destination, DestinationId, Str},
+    protocol::is_valid_raw_protocol,
     runtime::Runtime,
 };
 
@@ -130,6 +131,43 @@ impl fmt::Display for SamVersion {
             Self::V33 => write!(f, "3.3"),
         }
     }
+}
+
+/// Validate RAW protocol options, including defaults for listen protocol.
+fn validate_raw_protocol_options(
+    options: &HashMap<&str, &str>,
+    validate_listen_protocol: bool,
+) -> Result<(), ()> {
+    let parse = |key: &str| -> Result<Option<u8>, ()> {
+        options.get(key).map(|value| value.parse::<u8>().map_err(|_| ())).transpose()
+    };
+
+    // Default outbound/layer protocol is 18 (anonymous datagrams).
+    let protocol = parse("PROTOCOL")?.unwrap_or(18);
+
+    if !is_valid_raw_protocol(protocol) {
+        tracing::warn!(
+            target: LOG_TARGET,
+            ?protocol,
+            "reserved RAW protocol",
+        );
+        return Err(());
+    }
+
+    if validate_listen_protocol {
+        let listen_protocol = parse("LISTEN_PROTOCOL")?.unwrap_or(protocol);
+
+        if !is_valid_raw_protocol(listen_protocol) {
+            tracing::warn!(
+                target: LOG_TARGET,
+                ?listen_protocol,
+                "reserved RAW listen protocol",
+            );
+            return Err(());
+        }
+    }
+
+    Ok(())
 }
 
 /// Destination context.
@@ -406,6 +444,10 @@ impl<'a, R: Runtime> TryFrom<ParsedCommand<'a, R>> for SamCommand {
                             parsed_cmd.key_value_pairs.insert("HOST", "127.0.0.1");
                         }
 
+                        if style == Some("RAW") {
+                            validate_raw_protocol_options(&parsed_cmd.key_value_pairs, false)?;
+                        }
+
                         match style {
                             Some("RAW") => SessionKind::Anonymous,
                             Some("DATAGRAM") => SessionKind::Datagram,
@@ -622,6 +664,10 @@ impl<'a, R: Runtime> TryFrom<ParsedCommand<'a, R>> for SamCommand {
                         // if no host was specified, default to localhost
                         if parsed_cmd.key_value_pairs.get("HOST").is_none() {
                             parsed_cmd.key_value_pairs.insert("HOST", "127.0.0.1");
+                        }
+
+                        if style == Some("RAW") {
+                            validate_raw_protocol_options(&parsed_cmd.key_value_pairs, true)?;
                         }
 
                         match style {
@@ -1903,6 +1949,33 @@ mod tests {
             }
             response => panic!("invalid response: {response:?}"),
         }
+    }
+
+    #[test]
+    fn validate_raw_protocol_options() {
+        for protocol in ["6", "17", "19", "20"] {
+            assert!(SamCommand::parse::<MockRuntime>(&format!(
+                "SESSION CREATE STYLE=RAW ID=test PORT=8888 PROTOCOL={protocol} DESTINATION=TRANSIENT"
+            ))
+            .is_none());
+            assert!(SamCommand::parse::<MockRuntime>(&format!(
+                "SESSION ADD STYLE=RAW ID=sub PORT=8888 PROTOCOL={protocol}"
+            ))
+            .is_none());
+            assert!(SamCommand::parse::<MockRuntime>(&format!(
+                "SESSION ADD STYLE=RAW ID=sub PORT=8888 LISTEN_PROTOCOL={protocol}"
+            ))
+            .is_none());
+        }
+
+        assert!(SamCommand::parse::<MockRuntime>(
+            "SESSION CREATE STYLE=RAW ID=test PORT=8888 PROTOCOL=222 DESTINATION=TRANSIENT"
+        )
+        .is_some());
+        assert!(SamCommand::parse::<MockRuntime>(
+            "SESSION ADD STYLE=RAW ID=sub PORT=8888 PROTOCOL=222 LISTEN_PROTOCOL=0"
+        )
+        .is_some());
     }
 
     #[test]

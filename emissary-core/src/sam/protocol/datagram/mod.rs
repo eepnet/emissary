@@ -21,7 +21,7 @@ use crate::{
     error::Error,
     i2cp::I2cpPayload,
     primitives::{DatagramFlags, Destination, Mapping, OfflineSignature},
-    protocol::Protocol,
+    protocol::{is_valid_raw_protocol, Protocol},
     runtime::Runtime,
     sam::parser::{SamVersion, SessionKind},
 };
@@ -147,12 +147,18 @@ impl<R: Runtime> DatagramManager<R> {
             ),
             SessionKind::Anonymous => {
                 let protocol = if sub_session {
-                    options
+                    let protocol = options
                         .get("LISTEN_PROTOCOL")
                         .or_else(|| options.get("PROTOCOL"))
                         .map(|protocol| protocol.parse::<u8>().map_err(|_| ()))
                         .transpose()?
-                        .unwrap_or(Protocol::Anonymous.as_u8())
+                        .unwrap_or(Protocol::Anonymous.as_u8());
+
+                    if !is_valid_raw_protocol(protocol) {
+                        return Err(());
+                    }
+
+                    protocol
                 } else {
                     0
                 };

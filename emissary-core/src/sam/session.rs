@@ -23,7 +23,7 @@ use crate::{
     events::EventHandle,
     i2cp::{I2cpPayload, I2cpPayloadBuilder},
     primitives::{Destination as Dest, DestinationId, LeaseSet2, LeaseSet2Header, Mapping},
-    protocol::Protocol,
+    protocol::{is_valid_raw_protocol, Protocol},
     runtime::{AddressBook, JoinSet, Runtime},
     sam::{
         parser::{DestinationContext, SamCommand, SamVersion, SessionKind},
@@ -583,13 +583,25 @@ impl<R: Runtime> SamSession<R> {
 
         let destination_id = destination.id();
         let protocol = if core::matches!(kind, SessionKind::Anonymous) {
-            datagram_option_u8(&options, "PROTOCOL").unwrap_or_else(|| {
+            let protocol = datagram_option_u8(&options, "PROTOCOL").unwrap_or_else(|| {
                 if core::matches!(self.session_kind, SamSessionKind::Primary { .. }) {
                     Protocol::Anonymous.as_u8()
                 } else {
                     self.protocol
                 }
-            })
+            });
+
+            if !is_valid_raw_protocol(protocol) {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    session_id = %self.session_id,
+                    ?protocol,
+                    "dropping datagram with reserved RAW protocol",
+                );
+                return;
+            }
+
+            protocol
         } else {
             self.session_kind.as_protocol(&session_id)
         };
