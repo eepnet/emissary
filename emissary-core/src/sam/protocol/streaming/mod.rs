@@ -43,7 +43,7 @@ use hashbrown::{HashMap, HashSet};
 use rand::Rng;
 use thingbuf::mpsc::{channel, Receiver, Sender};
 
-use alloc::{boxed::Box, collections::VecDeque, format, string::String, vec, vec::Vec};
+use alloc::{boxed::Box, collections::VecDeque, format, string::String, sync::Arc, vec, vec::Vec};
 use core::{
     future::Future,
     pin::Pin,
@@ -238,6 +238,15 @@ struct PendingOutboundStream<R: Runtime> {
     src_port: u16,
 }
 
+/// Per-session stream listener state.
+struct StreamSession<R: Runtime> {
+    /// Listener for this session.
+    listener: StreamListener<R>,
+
+    /// Local I2CP port this session listens on. `0` is a wildcard.
+    listen_port: u16,
+}
+
 /// I2P virtual stream manager.
 pub struct StreamManager<R: Runtime> {
     /// TX channels for sending [`Packet`]'s to active streams.
@@ -254,9 +263,6 @@ pub struct StreamManager<R: Runtime> {
     /// Destination ID -> stream ID mappings.
     destination_streams: HashMap<DestinationId, HashSet<u32>>,
 
-    /// Stream listener.
-    listener: StreamListener<R>,
-
     /// RX channel for receiving [`Packet`]s from active streams.
     outbound_rx: Receiver<(DeliveryStyle, Vec<u8>, u16, u16)>,
 
@@ -269,8 +275,14 @@ pub struct StreamManager<R: Runtime> {
     /// Pending events.
     pending_events: VecDeque<StreamManagerEvent>,
 
+    /// Pending inbound stream -> owning session mapping.
+    pending_stream_sessions: HashMap<u32, Arc<str>>,
+
     /// Whether peer information sent to clients includes SAM 3.2 port fields.
     send_ports: bool,
+
+    /// Per-session stream listeners.
+    stream_sessions: HashMap<Arc<str>, StreamSession<R>>,
 
     /// Pending inbound streams.
     ///
@@ -304,19 +316,61 @@ impl<R: Runtime> StreamManager<R> {
             destination,
             destination_id: destination_id.clone(),
             destination_streams: HashMap::new(),
-            listener: StreamListener::new(destination_id),
             outbound_rx,
             outbound_timers: R::join_set(),
             outbound_tx,
             pending_events: VecDeque::new(),
             pending_inbound: HashMap::new(),
+            pending_stream_sessions: HashMap::new(),
             send_ports,
+            stream_sessions: HashMap::new(),
             pending_outbound: HashMap::new(),
             prune_timer: R::timer(PENDING_STREAM_PRUNE_THRESHOLD),
             shutdown_handler: ShutdownHandler::new(),
             signing_key,
             streams: R::join_set(),
         }
+    }
+
+    /// Register a stream sub-session and its listen port.
+    pub fn add_sub_session(&mut self, session_id: Arc<str>, listen_port: u16) -> Result<(), ()> {
+        if self.stream_sessions.values().any(|session| session.listen_port == listen_port) {
+            return Err(());
+        }
+
+        self.stream_sessions.insert(
+            session_id,
+            StreamSession {
+                listener: StreamListener::new(self.destination_id.clone()),
+                listen_port,
+            },
+        );
+        Ok(())
+    }
+
+    /// Remove a stream sub-session and its listener.
+    pub fn remove_sub_session(&mut self, session_id: &str) {
+        self.stream_sessions.remove(session_id);
+
+        let removed = self
+            .pending_stream_sessions
+            .iter()
+            .filter_map(|(stream_id, owner)| (owner.as_ref() == session_id).then_some(*stream_id))
+            .collect::<Vec<_>>();
+
+        for stream_id in removed {
+            self.pending_inbound.remove(&stream_id);
+            self.pending_stream_sessions.remove(&stream_id);
+        }
+    }
+
+    /// Find the stream session handling an inbound stream for `dst_port`.
+    fn find_stream_session(&self, dst_port: u16) -> Option<Arc<str>> {
+        self.stream_sessions
+            .iter()
+            .find(|(_, session)| session.listen_port == dst_port)
+            .or_else(|| self.stream_sessions.iter().find(|(_, session)| session.listen_port == 0))
+            .map(|(session_id, _)| Arc::clone(session_id))
     }
 
     /// Handle message with `SYN`.
@@ -492,10 +546,26 @@ impl<R: Runtime> StreamManager<R> {
             "inbound stream accepted",
         );
 
-        // attempt to acquire a socket from `StreamListener`
+        // find the stream sub-session that listens on the destination port
+        let Some(stream_session) = self.find_stream_session(dst_port) else {
+            tracing::warn!(
+                target: LOG_TARGET,
+                local = %self.destination_id,
+                %dst_port,
+                "no stream session listener for destination port",
+            );
+            return Ok(());
+        };
+
+        // attempt to acquire a socket from the sub-session's listener
         //
         // if no listener exists, the stream is marked as pending
-        match self.listener.pop_socket() {
+        let socket = self
+            .stream_sessions
+            .get_mut(&stream_session)
+            .and_then(|session| session.listener.pop_socket());
+
+        match socket {
             Some(socket) => self.spawn_stream(
                 socket,
                 recv_stream_id,
@@ -540,6 +610,7 @@ impl<R: Runtime> StreamManager<R> {
                 ));
 
                 self.pending_inbound.insert(recv_stream_id, pending);
+                self.pending_stream_sessions.insert(recv_stream_id, stream_session);
                 self.destination_streams
                     .entry(destination_id.clone())
                     .or_default()
@@ -596,7 +667,7 @@ impl<R: Runtime> StreamManager<R> {
         };
         let initial_message = match &socket {
             // `destination` must exist if this is an inbound stream
-            SocketKind::Accept { silent, .. } | SocketKind::Forwarded { silent, .. } if !silent => {
+            SocketKind::Accept { silent, .. } | SocketKind::Forwarded { silent, .. } if !silent =>
                 Some(
                     if self.send_ports {
                         format!(
@@ -610,11 +681,9 @@ impl<R: Runtime> StreamManager<R> {
                         )
                     }
                     .into_bytes(),
-                )
-            }
-            SocketKind::Connect { silent, .. } if !silent => {
-                Some(b"STREAM STATUS RESULT=OK\n".to_vec())
-            }
+                ),
+            SocketKind::Connect { silent, .. } if !silent =>
+                Some(b"STREAM STATUS RESULT=OK\n".to_vec()),
             _ => None,
         };
 
@@ -632,18 +701,16 @@ impl<R: Runtime> StreamManager<R> {
         //
         // accept/forward indicates an inbound stream
         match &socket {
-            SocketKind::Connect { .. } => {
+            SocketKind::Connect { .. } =>
                 self.pending_events.push_back(StreamManagerEvent::StreamOpened {
                     destination_id: destination_id.clone(),
                     direction: Direction::Outbound,
-                })
-            }
-            SocketKind::Accept { .. } | SocketKind::Forwarded { .. } => {
+                }),
+            SocketKind::Accept { .. } | SocketKind::Forwarded { .. } =>
                 self.pending_events.push_back(StreamManagerEvent::StreamOpened {
                     destination_id: destination_id.clone(),
                     direction: Direction::Inbound,
-                })
-            }
+                }),
         }
 
         // start new future for the stream in the background
@@ -743,27 +810,33 @@ impl<R: Runtime> StreamManager<R> {
     /// emits an event informing the [`StreamManager`] of it and the stream manager must check if
     /// there are any pending streams and if so, start event loops for the streams. If there are no
     /// pending streams, the event is ignored.
-    fn on_listener_ready(&mut self) {
+    fn on_listener_ready(&mut self, session_id: &Arc<str>) {
         tracing::debug!(
             target: LOG_TARGET,
             local = %self.destination_id,
+            %session_id,
             num_pending = ?self.pending_inbound.len(),
             "listener ready",
         );
 
-        // loop through all pending streams until either:
-        //  a) there are no more pending streams
-        //  b) there are no more available listeners
         loop {
-            let Some(stream_id) = self.pending_inbound.keys().next().copied() else {
+            let Some(stream_id) = self
+                .pending_stream_sessions
+                .iter()
+                .find_map(|(stream_id, owner)| (owner == session_id).then_some(*stream_id))
+            else {
                 return;
             };
 
-            let Some(socket) = self.listener.pop_socket() else {
+            let Some(socket) = self
+                .stream_sessions
+                .get_mut(session_id)
+                .and_then(|session| session.listener.pop_socket())
+            else {
                 return;
             };
 
-            // stream must exist since it was checked earlier that it's in the map
+            self.pending_stream_sessions.remove(&stream_id);
             let PendingStream {
                 remote_destination,
                 destination_id,
@@ -775,7 +848,6 @@ impl<R: Runtime> StreamManager<R> {
                 ..
             } = self.pending_inbound.remove(&stream_id).expect("to exist");
 
-            // spawn new task for the stream in the background
             self.spawn_stream(
                 socket,
                 stream_id,
@@ -806,9 +878,17 @@ impl<R: Runtime> StreamManager<R> {
     /// [`StreamListener::register_listener()`] returns `Ok(true)` to indicate that
     /// [`StreamManager`] can accept a pending inbound stream using the registered listener,
     /// if a pending stream exists.
-    pub fn register_listener(&mut self, kind: ListenerKind<R>) -> Result<(), StreamingError> {
-        if self.listener.register_listener(kind)? {
-            self.on_listener_ready();
+    pub fn register_listener(
+        &mut self,
+        session_id: &Arc<str>,
+        kind: ListenerKind<R>,
+    ) -> Result<(), StreamingError> {
+        let Some(session) = self.stream_sessions.get_mut(session_id) else {
+            return Err(StreamingError::ListenerMismatch);
+        };
+
+        if session.listener.register_listener(kind)? {
+            self.on_listener_ready(session_id);
         }
 
         Ok(())
@@ -885,6 +965,7 @@ impl<R: Runtime> StreamManager<R> {
                     if let Some(PendingStream { destination_id, .. }) =
                         self.pending_inbound.remove(&packet.recv_stream_id())
                     {
+                        self.pending_stream_sessions.remove(&packet.recv_stream_id());
                         if let Some(stream) = self.destination_streams.get_mut(&destination_id) {
                             stream.remove(&packet.recv_stream_id());
                         }
@@ -901,6 +982,7 @@ impl<R: Runtime> StreamManager<R> {
                     if let Some(PendingStream { destination_id, .. }) =
                         self.pending_inbound.remove(&packet.recv_stream_id())
                     {
+                        self.pending_stream_sessions.remove(&packet.recv_stream_id());
                         if let Some(stream) = self.destination_streams.get_mut(&destination_id) {
                             stream.remove(&packet.recv_stream_id());
                         }
@@ -1056,6 +1138,7 @@ impl<R: Runtime> StreamManager<R> {
         streams.into_iter().for_each(|stream_id| {
             self.active.remove(&stream_id);
             self.pending_inbound.remove(&stream_id);
+            self.pending_stream_sessions.remove(&stream_id);
             self.pending_outbound.remove(&stream_id);
         });
     }
@@ -1130,14 +1213,13 @@ impl<R: Runtime> futures::Stream for StreamManager<R> {
         match self.outbound_rx.poll_recv(cx) {
             Poll::Pending => {}
             Poll::Ready(None) => return Poll::Ready(None),
-            Poll::Ready(Some((delivery_style, packet, src_port, dst_port))) => {
+            Poll::Ready(Some((delivery_style, packet, src_port, dst_port))) =>
                 return Poll::Ready(Some(StreamManagerEvent::SendPacket {
                     delivery_style,
                     dst_port,
                     packet,
                     src_port,
-                }))
-            }
+                })),
         }
 
         loop {
@@ -1181,11 +1263,24 @@ impl<R: Runtime> futures::Stream for StreamManager<R> {
         }
 
         loop {
-            match self.listener.poll_next_unpin(cx) {
-                Poll::Pending => break,
-                Poll::Ready(None) => return Poll::Ready(None),
-                Poll::Ready(Some(StreamListenerEvent::ListenerReady)) => self.on_listener_ready(),
+            let mut ready = None;
+
+            for (session_id, session) in self.stream_sessions.iter_mut() {
+                match session.listener.poll_next_unpin(cx) {
+                    Poll::Pending => {}
+                    Poll::Ready(None) => {}
+                    Poll::Ready(Some(StreamListenerEvent::ListenerReady)) => {
+                        ready = Some(Arc::clone(session_id));
+                        break;
+                    }
+                }
             }
+
+            let Some(session_id) = ready else {
+                break;
+            };
+
+            self.on_listener_ready(&session_id);
         }
 
         loop {
@@ -1303,6 +1398,7 @@ impl<R: Runtime> futures::Stream for StreamManager<R> {
                         "pruning stale pending stream",
                     );
                     self.pending_inbound.remove(&stream_id);
+                    self.pending_stream_sessions.remove(&stream_id);
                 });
 
             // create new timer and register it into the executor
@@ -1370,13 +1466,17 @@ mod tests {
         let signing_key = SigningPrivateKey::from_bytes(&[0u8; 32]).unwrap();
         let destination = Destination::new::<MockRuntime>(signing_key.public());
         let mut manager = StreamManager::<MockRuntime>::new(destination, signing_key, true);
+        manager.add_sub_session("test".into(), 0).unwrap();
 
         assert!(manager
-            .register_listener(ListenerKind::Ephemeral {
-                socket,
-                silent: false,
-                pending_routing_path_handle: PendingRoutingPathHandle::create(),
-            })
+            .register_listener(
+                &"test".into(),
+                ListenerKind::Ephemeral {
+                    socket,
+                    silent: false,
+                    pending_routing_path_handle: PendingRoutingPathHandle::create(),
+                }
+            )
             .is_ok());
     }
 
@@ -1386,6 +1486,7 @@ mod tests {
         let destination = Destination::new::<MockRuntime>(signing_key.public());
         let destination_id = destination.id();
         let mut manager = StreamManager::<MockRuntime>::new(destination, signing_key, true);
+        manager.add_sub_session("test".into(), 0).unwrap();
 
         let mut packets = (0..3)
             .into_iter()
@@ -1487,6 +1588,7 @@ mod tests {
         let destination = Destination::new::<MockRuntime>(signing_key.public());
         let destination_id = destination.id();
         let mut manager = StreamManager::<MockRuntime>::new(destination, signing_key, true);
+        manager.add_sub_session("test".into(), 0).unwrap();
 
         // register new inbound stream and since there are no listener, the stream will be pending
         let signing_key = SigningPrivateKey::from_bytes(&[1u8; 32]).unwrap();
@@ -1519,11 +1621,14 @@ mod tests {
         let socket = Box::new(SamSocket::<MockRuntime>::new(stream2.unwrap()));
 
         assert!(manager
-            .register_listener(ListenerKind::Ephemeral {
-                socket,
-                silent: true,
-                pending_routing_path_handle: PendingRoutingPathHandle::create(),
-            })
+            .register_listener(
+                &"test".into(),
+                ListenerKind::Ephemeral {
+                    socket,
+                    silent: true,
+                    pending_routing_path_handle: PendingRoutingPathHandle::create(),
+                }
+            )
             .is_ok());
         assert!(manager.pending_inbound.is_empty());
 
@@ -1566,6 +1671,7 @@ mod tests {
         let destination_id = local_destination.id();
         let mut manager =
             StreamManager::<MockRuntime>::new(local_destination.clone(), local_signing_key, true);
+        manager.add_sub_session("test".into(), 0).unwrap();
 
         // register new inbound stream and since there are no listener, the stream will be pending
         let remote_signing_key = SigningPrivateKey::from_bytes(&[1u8; 32]).unwrap();
@@ -1609,11 +1715,14 @@ mod tests {
         tokio::spawn(async move { while routing_path_manager.next().await.is_some() {} });
 
         assert!(manager
-            .register_listener(ListenerKind::Ephemeral {
-                socket,
-                silent: false,
-                pending_routing_path_handle,
-            })
+            .register_listener(
+                &"test".into(),
+                ListenerKind::Ephemeral {
+                    socket,
+                    silent: false,
+                    pending_routing_path_handle,
+                }
+            )
             .is_ok());
         assert!(!manager.pending_inbound.is_empty());
 
@@ -1672,6 +1781,7 @@ mod tests {
         let destination = Destination::new::<MockRuntime>(signing_key.public());
         let destination_id = destination.id();
         let mut manager = StreamManager::<MockRuntime>::new(destination, signing_key, true);
+        manager.add_sub_session("test".into(), 0).unwrap();
 
         // register new inbound stream and since there are no listener, the stream will be pending
         let signing_key = SigningPrivateKey::from_bytes(&[1u8; 32]).unwrap();
@@ -1715,12 +1825,15 @@ mod tests {
         tokio::spawn(async move { while routing_path_manager.next().await.is_some() {} });
 
         assert!(manager
-            .register_listener(ListenerKind::Persistent {
-                socket,
-                port,
-                silent: false,
-                pending_routing_path_handle,
-            })
+            .register_listener(
+                &"test".into(),
+                ListenerKind::Persistent {
+                    socket,
+                    port,
+                    silent: false,
+                    pending_routing_path_handle,
+                }
+            )
             .is_ok());
         assert!(!manager.pending_inbound.is_empty());
 
@@ -1782,6 +1895,7 @@ mod tests {
         let destination = Destination::new::<MockRuntime>(signing_key.public());
         let destination_id = destination.id();
         let mut manager = StreamManager::<MockRuntime>::new(destination, signing_key, true);
+        manager.add_sub_session("test".into(), 0).unwrap();
 
         // register new inbound stream and since there are no listener, the stream will be pending
         let signing_key = SigningPrivateKey::from_bytes(&[1u8; 32]).unwrap();
@@ -1908,11 +2022,14 @@ mod tests {
         tokio::spawn(async move { while let Some(_) = path_manager.next().await {} });
 
         assert!(manager
-            .register_listener(ListenerKind::Ephemeral {
-                socket,
-                silent: true,
-                pending_routing_path_handle: pending_handle,
-            })
+            .register_listener(
+                &"test".into(),
+                ListenerKind::Ephemeral {
+                    socket,
+                    silent: true,
+                    pending_routing_path_handle: pending_handle,
+                }
+            )
             .is_ok());
         assert!(manager.pending_inbound.is_empty());
 
@@ -1935,12 +2052,14 @@ mod tests {
             let destination = Destination::new::<MockRuntime>(signing_key.public());
             StreamManager::<MockRuntime>::new(destination, signing_key, true)
         };
+        manager1.add_sub_session("test".into(), 0).unwrap();
 
         let mut manager2 = {
             let signing_key = SigningPrivateKey::from_bytes(&[1u8; 32]).unwrap();
             let destination = Destination::new::<MockRuntime>(signing_key.public());
             StreamManager::<MockRuntime>::new(destination, signing_key, true)
         };
+        manager2.add_sub_session("test".into(), 0).unwrap();
 
         let outbound1 = TunnelId::random();
         let inbound1 = Lease::random();
@@ -1972,11 +2091,14 @@ mod tests {
         // register listener for `manager1`
         let (socket, _) = socket_factory.socket().await;
         assert!(manager1
-            .register_listener(ListenerKind::Ephemeral {
-                socket,
-                silent: true,
-                pending_routing_path_handle: pending_handle,
-            })
+            .register_listener(
+                &"test".into(),
+                ListenerKind::Ephemeral {
+                    socket,
+                    silent: true,
+                    pending_routing_path_handle: pending_handle,
+                }
+            )
             .is_ok());
 
         // create new oubound stream to `manager1`
@@ -2052,6 +2174,7 @@ mod tests {
             let destination = Destination::new::<MockRuntime>(signing_key.public());
             StreamManager::<MockRuntime>::new(destination, signing_key, true)
         };
+        manager2.add_sub_session("test".into(), 0).unwrap();
 
         let mut path_manager = RoutingPathManager::<MockRuntime>::new(
             manager2.destination_id.clone(),
@@ -2115,6 +2238,7 @@ mod tests {
             let destination = Destination::new::<MockRuntime>(signing_key.public());
             StreamManager::<MockRuntime>::new(destination, signing_key, true)
         };
+        manager.add_sub_session("test".into(), 0).unwrap();
 
         let signing_key = SigningPrivateKey::from_bytes(&[1u8; 32]).unwrap();
         let destination = Destination::new::<MockRuntime>(signing_key.public());
@@ -2140,11 +2264,14 @@ mod tests {
         // register listener for `manager1`
         let (socket, mut client_socket) = socket_factory.socket().await;
         assert!(manager
-            .register_listener(ListenerKind::Ephemeral {
-                socket,
-                silent: true,
-                pending_routing_path_handle: pending_handle,
-            })
+            .register_listener(
+                &"test".into(),
+                ListenerKind::Ephemeral {
+                    socket,
+                    silent: true,
+                    pending_routing_path_handle: pending_handle,
+                }
+            )
             .is_ok());
 
         // handle syn packet and spawn manager in the background
@@ -2180,6 +2307,7 @@ mod tests {
             let destination = Destination::new::<MockRuntime>(signing_key.public());
             StreamManager::<MockRuntime>::new(destination, signing_key, true)
         };
+        manager.add_sub_session("test".into(), 0).unwrap();
 
         let signing_key = SigningPrivateKey::from_bytes(&[1u8; 32]).unwrap();
         let destination = Destination::new::<MockRuntime>(signing_key.public());
@@ -2206,11 +2334,14 @@ mod tests {
         // register listener for `manager1`
         let (socket, client_socket) = socket_factory.socket().await;
         assert!(manager
-            .register_listener(ListenerKind::Ephemeral {
-                socket,
-                silent: false,
-                pending_routing_path_handle: pending_handle,
-            })
+            .register_listener(
+                &"test".into(),
+                ListenerKind::Ephemeral {
+                    socket,
+                    silent: false,
+                    pending_routing_path_handle: pending_handle,
+                }
+            )
             .is_ok());
 
         // handle syn packet and spawn manager in the background
@@ -2252,6 +2383,7 @@ mod tests {
             let destination = Destination::new::<MockRuntime>(signing_key.public());
             StreamManager::<MockRuntime>::new(destination, signing_key, true)
         };
+        manager.add_sub_session("test".into(), 0).unwrap();
 
         let signing_key = SigningPrivateKey::from_bytes(&[1u8; 32]).unwrap();
         let destination = Destination::new::<MockRuntime>(signing_key.public());
@@ -2289,11 +2421,14 @@ mod tests {
         // register listener for `manager1`
         let (socket, client_socket) = socket_factory.socket().await;
         assert!(manager
-            .register_listener(ListenerKind::Ephemeral {
-                socket,
-                silent: false,
-                pending_routing_path_handle: pending_handle,
-            })
+            .register_listener(
+                &"test".into(),
+                ListenerKind::Ephemeral {
+                    socket,
+                    silent: false,
+                    pending_routing_path_handle: pending_handle,
+                }
+            )
             .is_ok());
 
         tokio::spawn(async move { while let Some(_) = manager.next().await {} });
@@ -2325,6 +2460,7 @@ mod tests {
             let destination = Destination::new::<MockRuntime>(signing_key.public());
             StreamManager::<MockRuntime>::new(destination, signing_key, true)
         };
+        manager.add_sub_session("test".into(), 0).unwrap();
 
         let signing_key = SigningPrivateKey::from_bytes(&[1u8; 32]).unwrap();
         let destination = Destination::new::<MockRuntime>(signing_key.public());
@@ -2361,11 +2497,14 @@ mod tests {
         // register listener for `manager1`
         let (socket, client_socket) = socket_factory.socket().await;
         assert!(manager
-            .register_listener(ListenerKind::Ephemeral {
-                socket,
-                silent: true,
-                pending_routing_path_handle: pending_handle,
-            })
+            .register_listener(
+                &"test".into(),
+                ListenerKind::Ephemeral {
+                    socket,
+                    silent: true,
+                    pending_routing_path_handle: pending_handle,
+                }
+            )
             .is_ok());
 
         tokio::spawn(async move { while let Some(_) = manager.next().await {} });
@@ -2388,12 +2527,14 @@ mod tests {
             let destination = Destination::new::<MockRuntime>(signing_key.public());
             StreamManager::<MockRuntime>::new(destination, signing_key, true)
         };
+        manager1.add_sub_session("test".into(), 0).unwrap();
 
         let mut manager2 = {
             let signing_key = SigningPrivateKey::from_bytes(&[1u8; 32]).unwrap();
             let destination = Destination::new::<MockRuntime>(signing_key.public());
             StreamManager::<MockRuntime>::new(destination, signing_key, true)
         };
+        manager2.add_sub_session("test".into(), 0).unwrap();
 
         let outbound1 = TunnelId::random();
         let inbound1 = Lease::random();
@@ -2425,11 +2566,14 @@ mod tests {
         // register listener for `manager1`
         let (socket, mut listener_stream) = socket_factory.socket().await;
         assert!(manager1
-            .register_listener(ListenerKind::Ephemeral {
-                socket,
-                silent: true,
-                pending_routing_path_handle: pending_handle,
-            })
+            .register_listener(
+                &"test".into(),
+                ListenerKind::Ephemeral {
+                    socket,
+                    silent: true,
+                    pending_routing_path_handle: pending_handle,
+                }
+            )
             .is_ok());
 
         // create new oubound stream to `manager1`
@@ -2509,6 +2653,7 @@ mod tests {
             let destination = Destination::new::<MockRuntime>(signing_key.public());
             StreamManager::<MockRuntime>::new(destination, signing_key, true)
         };
+        manager.add_sub_session("test".into(), 0).unwrap();
 
         // build syn packet without signature
         let payload = {
@@ -2543,6 +2688,7 @@ mod tests {
             let destination = Destination::new::<MockRuntime>(signing_key.public());
             StreamManager::<MockRuntime>::new(destination, signing_key, true)
         };
+        manager.add_sub_session("test".into(), 0).unwrap();
 
         // build syn packet without replay protection
         let packet = {
@@ -2594,6 +2740,7 @@ mod tests {
             Destination::parse(&out).unwrap()
         };
         let mut manager = StreamManager::<MockRuntime>::new(destination, signing_key, true);
+        manager.add_sub_session("test".into(), 0).unwrap();
 
         let payload = vec![
             0, 0, 0, 0, 7, 170, 162, 225, 0, 0, 0, 0, 0, 0, 0, 0, 8, 92, 237, 166, 51, 230, 31, 2,
@@ -2661,6 +2808,7 @@ mod tests {
             Destination::parse(&out).unwrap()
         };
         let mut manager = StreamManager::<MockRuntime>::new(destination, signing_key, true);
+        manager.add_sub_session("test".into(), 0).unwrap();
 
         let payload = vec![
             0, 0, 0, 0, 7, 170, 162, 225, 0, 0, 0, 0, 0, 0, 0, 0, 8, 92, 237, 166, 51, 230, 31, 2,
@@ -2710,6 +2858,7 @@ mod tests {
             let destination = Destination::new::<MockRuntime>(signing_key.public());
             StreamManager::<MockRuntime>::new(destination, signing_key, true)
         };
+        manager.add_sub_session("test".into(), 0).unwrap();
 
         let packet = {
             let signing_key = SigningPrivateKey::from_bytes(&[1u8; 32]).unwrap();
@@ -2745,6 +2894,7 @@ mod tests {
         let signing_key = SigningPrivateKey::from_bytes(&[0u8; 32]).unwrap();
         let destination = Destination::new::<MockRuntime>(signing_key.public());
         let mut manager = StreamManager::<MockRuntime>::new(destination, signing_key, true);
+        manager.add_sub_session("test".into(), 0).unwrap();
 
         let input = vec![
             226, 27, 26, 214, 19, 0, 72, 226, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 8, 233, 2, 49, 0, 0,
@@ -2800,21 +2950,26 @@ mod tests {
             let destination = Destination::new::<MockRuntime>(signing_key.public());
             StreamManager::<MockRuntime>::new(destination, signing_key, true)
         };
+        manager1.add_sub_session("test".into(), 0).unwrap();
 
         let mut manager2 = {
             let signing_key = SigningPrivateKey::from_bytes(&[1u8; 32]).unwrap();
             let destination = Destination::new::<MockRuntime>(signing_key.public());
             StreamManager::<MockRuntime>::new(destination, signing_key, true)
         };
+        manager2.add_sub_session("test".into(), 0).unwrap();
 
         // register listener for `manager1`
         let (socket, _) = socket_factory.socket().await;
         assert!(manager1
-            .register_listener(ListenerKind::Ephemeral {
-                socket,
-                silent: true,
-                pending_routing_path_handle: PendingRoutingPathHandle::create(),
-            })
+            .register_listener(
+                &"test".into(),
+                ListenerKind::Ephemeral {
+                    socket,
+                    silent: true,
+                    pending_routing_path_handle: PendingRoutingPathHandle::create(),
+                }
+            )
             .is_ok());
 
         let mut path_manager = RoutingPathManager::<MockRuntime>::new(
@@ -2863,12 +3018,14 @@ mod tests {
             let destination = Destination::new::<MockRuntime>(signing_key.public());
             StreamManager::<MockRuntime>::new(destination, signing_key, true)
         };
+        manager1.add_sub_session("test".into(), 0).unwrap();
 
         let mut manager2 = {
             let signing_key = SigningPrivateKey::from_bytes(&[1u8; 32]).unwrap();
             let destination = Destination::new::<MockRuntime>(signing_key.public());
             StreamManager::<MockRuntime>::new(destination, signing_key, true)
         };
+        manager2.add_sub_session("test".into(), 0).unwrap();
 
         let outbound1 = TunnelId::random();
         let inbound1 = Lease::random();
@@ -2900,11 +3057,14 @@ mod tests {
         // register listener for `manager1`
         let (socket, _) = socket_factory.socket().await;
         assert!(manager1
-            .register_listener(ListenerKind::Ephemeral {
-                socket,
-                silent: true,
-                pending_routing_path_handle: pending_handle,
-            })
+            .register_listener(
+                &"test".into(),
+                ListenerKind::Ephemeral {
+                    socket,
+                    silent: true,
+                    pending_routing_path_handle: pending_handle,
+                }
+            )
             .is_ok());
 
         // create new oubound stream to `manager1`
@@ -2985,6 +3145,7 @@ mod tests {
             let destination = Destination::new::<MockRuntime>(signing_key.public());
             StreamManager::<MockRuntime>::new(destination, signing_key, true)
         };
+        manager2.add_sub_session("test".into(), 0).unwrap();
 
         let mut outbound = (0..3).map(|_| TunnelId::random()).collect::<HashSet<_>>();
         let mut inbound = (0..3)
@@ -3075,12 +3236,14 @@ mod tests {
             let destination = Destination::new::<MockRuntime>(signing_key.public());
             StreamManager::<MockRuntime>::new(destination, signing_key, true)
         };
+        manager1.add_sub_session("test".into(), 0).unwrap();
 
         let mut manager2 = {
             let signing_key = SigningPrivateKey::from_bytes(&[1u8; 32]).unwrap();
             let destination = Destination::new::<MockRuntime>(signing_key.public());
             StreamManager::<MockRuntime>::new(destination, signing_key, true)
         };
+        manager2.add_sub_session("test".into(), 0).unwrap();
 
         let outbound1 = TunnelId::random();
         let inbound1 = Lease {
@@ -3126,11 +3289,14 @@ mod tests {
         // register listener for `manager1`
         let (socket, _) = socket_factory.socket().await;
         assert!(manager1
-            .register_listener(ListenerKind::Ephemeral {
-                socket,
-                silent: true,
-                pending_routing_path_handle: pending_handle,
-            })
+            .register_listener(
+                &"test".into(),
+                ListenerKind::Ephemeral {
+                    socket,
+                    silent: true,
+                    pending_routing_path_handle: pending_handle,
+                }
+            )
             .is_ok());
 
         // create new oubound stream to `manager1`
@@ -3209,6 +3375,7 @@ mod tests {
             let destination = Destination::new::<MockRuntime>(signing_key.public());
             StreamManager::<MockRuntime>::new(destination, signing_key, true)
         };
+        manager2.add_sub_session("test".into(), 0).unwrap();
 
         let mut path_manager = RoutingPathManager::<MockRuntime>::new(
             manager2.destination_id.clone(),
@@ -3242,5 +3409,22 @@ mod tests {
             .expect("to succeed");
 
         assert_eq!(response, "STREAM STATUS RESULT=CANT_REACH_PEER\n");
+    }
+
+    #[tokio::test]
+    async fn stream_session_routing() {
+        let signing_key = SigningPrivateKey::from_bytes(&[0u8; 32]).unwrap();
+        let destination = Destination::new::<MockRuntime>(signing_key.public());
+        let mut manager = StreamManager::<MockRuntime>::new(destination, signing_key, true);
+
+        assert!(manager.add_sub_session("exact".into(), 100).is_ok());
+        assert!(manager.add_sub_session("default".into(), 0).is_ok());
+        assert!(manager.add_sub_session("duplicate".into(), 100).is_err());
+
+        assert_eq!(manager.find_stream_session(100).as_deref(), Some("exact"));
+        assert_eq!(manager.find_stream_session(200).as_deref(), Some("default"));
+
+        manager.remove_sub_session("exact");
+        assert_eq!(manager.find_stream_session(100).as_deref(), Some("default"));
     }
 }

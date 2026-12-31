@@ -137,9 +137,8 @@ pub enum PendingSessionState<R: Runtime> {
 impl<R: Runtime> fmt::Debug for PendingSessionState<R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::AwaitingLeaseSet { .. } => {
-                f.debug_struct("PendingSessionState::AwaitingLeaseSet").finish_non_exhaustive()
-            }
+            Self::AwaitingLeaseSet { .. } =>
+                f.debug_struct("PendingSessionState::AwaitingLeaseSet").finish_non_exhaustive(),
             Self::AwaitingSession { stream_id } => f
                 .debug_struct("PendingSessionState::AwaitingSession")
                 .field("stream_id", &stream_id)
@@ -225,6 +224,14 @@ impl SamSessionKind {
         }
     }
 
+    /// Get the registered configuration for a PRIMARY sub-session.
+    pub fn session_config(&self, session_id: &Arc<str>) -> Option<&SessionConfig> {
+        match self {
+            Self::Primary { sub_sessions } => sub_sessions.get(session_id),
+            _ => None,
+        }
+    }
+
     /// Get the datagram style for `session_id`, if the session supports datagrams.
     pub fn datagram_kind(&self, session_id: &Arc<str>) -> Option<SessionKind> {
         match self {
@@ -249,9 +256,7 @@ impl SamSessionKind {
         let kind = match self {
             Self::Stream => return crate::protocol::Protocol::Streaming.as_u8(),
             Self::Datagram { kind } => kind,
-            Self::Primary { sub_sessions } => {
-                &sub_sessions.get(session_id).expect("to exist").kind
-            }
+            Self::Primary { sub_sessions } => &sub_sessions.get(session_id).expect("to exist").kind,
         };
 
         match kind {
@@ -268,12 +273,10 @@ impl fmt::Debug for SamSessionKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Stream => f.debug_struct("SamSessionKind::Stream").finish(),
-            Self::Datagram { .. } => {
-                f.debug_struct("SamSessionKind::Datagram").finish_non_exhaustive()
-            }
-            Self::Primary { .. } => {
-                f.debug_struct("SamSessionKind::Primary").finish_non_exhaustive()
-            }
+            Self::Datagram { .. } =>
+                f.debug_struct("SamSessionKind::Datagram").finish_non_exhaustive(),
+            Self::Primary { .. } =>
+                f.debug_struct("SamSessionKind::Primary").finish_non_exhaustive(),
         }
     }
 }

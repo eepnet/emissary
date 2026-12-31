@@ -23,7 +23,7 @@ use crate::{
     primitives::{DatagramFlags, Destination, Mapping, OfflineSignature},
     protocol::Protocol,
     runtime::Runtime,
-    sam::parser::{SamVersion, SessionKind},
+    sam::parser::{SamVersion, SessionConfig, SessionKind},
 };
 
 use bytes::{BufMut, Bytes, BytesMut};
@@ -31,7 +31,7 @@ use hashbrown::HashMap;
 use nom::bytes::complete::take;
 use thingbuf::mpsc::Sender;
 
-use alloc::{borrow::Cow, format, vec::Vec};
+use alloc::{borrow::Cow, format, string::String, sync::Arc, vec::Vec};
 use core::marker::PhantomData;
 
 /// Logging target for the file.
@@ -42,6 +42,9 @@ const LOG_TARGET: &str = "emissary::datagram";
 struct DatagramListener {
     /// Session kind which determines how the received payload is framed for the client.
     kind: SessionKind,
+
+    /// Sub-session ID, if this listener belongs to a PRIMARY session.
+    session_id: Option<Arc<str>>,
 
     /// I2CP protocol number. `0` means any protocol.
     protocol: u8,
@@ -101,92 +104,37 @@ impl<R: Runtime> DatagramManager<R> {
             _runtime: Default::default(),
         };
 
-        if !core::matches!(kind, SessionKind::Primary | SessionKind::Stream)
-            && options.contains_key("PORT")
-        {
-            if let Ok(listener) = Self::parse_listener(kind, &options, send_ports, false) {
-                manager.listeners.insert((listener.protocol, listener.port), listener);
+        if !core::matches!(kind, SessionKind::Primary | SessionKind::Stream) {
+            if let Ok(config) = SessionConfig::from_options(kind, &options, false) {
+                if let Ok(listener) = Self::listener_from_config(&config, send_ports, None) {
+                    manager.listeners.insert((listener.protocol, listener.port), listener);
+                }
             }
         }
 
         manager
     }
 
-    /// Parse a listener from session options.
-    fn parse_listener(
-        kind: SessionKind,
-        options: &HashMap<String, String>,
+    /// Build a listener from a validated session configuration.
+    fn listener_from_config(
+        config: &SessionConfig,
         send_ports: bool,
-        sub_session: bool,
+        session_id: Option<Arc<str>>,
     ) -> Result<DatagramListener, ()> {
-        let udp_port = options
-            .get("PORT")
-            .ok_or(())
-            .and_then(|port| port.parse::<u16>().map_err(|_| ()))?;
+        let udp_port = config.udp_port.ok_or(())?;
 
-        let (protocol, port) = match kind {
-            SessionKind::Datagram => (
-                Protocol::Datagram.as_u8(),
-                if sub_session {
-                    Self::parse_port(options, "LISTEN_PORT")
-                        .or_else(|| Self::parse_port(options, "FROM_PORT"))
-                        .unwrap_or(0)
-                } else {
-                    0
-                },
-            ),
-            SessionKind::Datagram2 => (
-                Protocol::Datagram2.as_u8(),
-                if sub_session {
-                    Self::parse_port(options, "LISTEN_PORT")
-                        .or_else(|| Self::parse_port(options, "FROM_PORT"))
-                        .unwrap_or(0)
-                } else {
-                    0
-                },
-            ),
-            SessionKind::Anonymous => {
-                let protocol = if sub_session {
-                    options
-                        .get("LISTEN_PROTOCOL")
-                        .or_else(|| options.get("PROTOCOL"))
-                        .map(|protocol| protocol.parse::<u8>().map_err(|_| ()))
-                        .transpose()?
-                        .unwrap_or(Protocol::Anonymous.as_u8())
-                } else {
-                    0
-                };
-
-                let port = if sub_session {
-                    Self::parse_port(options, "LISTEN_PORT")
-                        .or_else(|| Self::parse_port(options, "FROM_PORT"))
-                        .unwrap_or(0)
-                } else {
-                    0
-                };
-
-                (protocol, port)
-            }
-            _ => return Err(()),
-        };
-
-        let header = send_ports
-            && options
-                .get("HEADER")
-                .is_some_and(|value| value.parse::<bool>().unwrap_or(false));
+        if core::matches!(config.kind, SessionKind::Primary | SessionKind::Stream) {
+            return Err(());
+        }
 
         Ok(DatagramListener {
-            kind,
-            protocol,
-            port,
+            kind: config.kind,
+            session_id,
+            protocol: config.listen_protocol,
+            port: config.listen_port,
             udp_port,
-            header,
+            header: config.header && send_ports,
         })
-    }
-
-    /// Parse an optional `u16` option.
-    fn parse_port(options: &HashMap<String, String>, key: &str) -> Option<u16> {
-        options.get(key).and_then(|port| port.parse::<u16>().ok())
     }
 
     /// Find the most specific listener for an incoming datagram.
@@ -410,12 +358,8 @@ impl<R: Runtime> DatagramManager<R> {
     ///
     /// The listener is keyed by its `(protocol, listen port)` pair. An existing listener with the
     /// same pair is rejected.
-    pub fn add_listener(
-        &mut self,
-        kind: SessionKind,
-        options: &HashMap<String, String>,
-    ) -> Result<(), ()> {
-        let listener = Self::parse_listener(kind, options, self.send_ports, true)?;
+    pub fn add_listener(&mut self, session_id: Arc<str>, config: &SessionConfig) -> Result<(), ()> {
+        let listener = Self::listener_from_config(config, self.send_ports, Some(session_id))?;
 
         if self.listeners.contains_key(&(listener.protocol, listener.port)) {
             let protocol = listener.protocol;
@@ -431,6 +375,12 @@ impl<R: Runtime> DatagramManager<R> {
 
         self.listeners.insert((listener.protocol, listener.port), listener);
         Ok(())
+    }
+
+    /// Remove all datagram listeners owned by a sub-session.
+    pub fn remove_listener(&mut self, session_id: &str) {
+        self.listeners
+            .retain(|_, listener| listener.session_id.as_deref() != Some(session_id));
     }
 }
 
@@ -525,19 +475,22 @@ mod tests {
         }
     }
 
+    fn config(kind: SessionKind, options: HashMap<String, String>) -> SessionConfig {
+        SessionConfig::from_options(kind, &options, true).unwrap()
+    }
+
     #[test]
     fn add_listener() {
         let (mut manager, _rx) = manager(SessionKind::Primary, HashMap::new());
 
-        assert!(manager
-            .add_listener(
-                SessionKind::Datagram,
-                &HashMap::from_iter([
-                    ("PORT".to_string(), "2048".to_string()),
-                    ("LISTEN_PORT".to_string(), "7777".to_string()),
-                ]),
-            )
-            .is_ok());
+        let config = config(
+            SessionKind::Datagram,
+            HashMap::from_iter([
+                ("PORT".to_string(), "2048".to_string()),
+                ("LISTEN_PORT".to_string(), "7777".to_string()),
+            ]),
+        );
+        assert!(manager.add_listener("sub".into(), &config).is_ok());
         assert_eq!(manager.listeners.get(&(17, 7777)).unwrap().udp_port, 2048);
     }
 
@@ -545,70 +498,67 @@ mod tests {
     fn add_listener_with_default_port() {
         let (mut manager, _rx) = manager(SessionKind::Primary, HashMap::new());
 
-        assert!(manager
-            .add_listener(
-                SessionKind::Datagram,
-                &HashMap::from_iter([("PORT".to_string(), "2048".to_string())]),
-            )
-            .is_ok());
+        let config = config(
+            SessionKind::Datagram,
+            HashMap::from_iter([("PORT".to_string(), "2048".to_string())]),
+        );
+        assert!(manager.add_listener("sub".into(), &config).is_ok());
         assert_eq!(manager.listeners.get(&(17, 0)).unwrap().udp_port, 2048);
     }
 
     #[test]
     fn add_listener_invalid_port() {
-        let (mut manager, _rx) = manager(SessionKind::Primary, HashMap::new());
+        let (_manager, _rx) = manager(SessionKind::Primary, HashMap::new());
 
-        assert!(manager
-            .add_listener(
-                SessionKind::Datagram,
-                &HashMap::from_iter([("PORT".to_string(), "hello, world".to_string())]),
-            )
-            .is_err());
+        assert!(SessionConfig::from_options(
+            SessionKind::Datagram,
+            &HashMap::from_iter([("PORT".to_string(), "hello, world".to_string())]),
+            true,
+        )
+        .is_err());
     }
 
     #[test]
     fn add_listener_port_missing() {
-        let (mut manager, _rx) = manager(SessionKind::Primary, HashMap::new());
+        let (_manager, _rx) = manager(SessionKind::Primary, HashMap::new());
 
-        assert!(manager
-            .add_listener(
-                SessionKind::Datagram,
-                &HashMap::from_iter([("FROM_PORT".to_string(), "1337".to_string())]),
-            )
-            .is_err());
+        assert!(SessionConfig::from_options(
+            SessionKind::Datagram,
+            &HashMap::from_iter([("FROM_PORT".to_string(), "1337".to_string())]),
+            true,
+        )
+        .is_err());
     }
 
     #[test]
     fn add_listener_invalid_src_port() {
-        let (mut manager, _rx) = manager(SessionKind::Primary, HashMap::new());
+        let (_manager, _rx) = manager(SessionKind::Primary, HashMap::new());
 
-        assert!(manager
-            .add_listener(
-                SessionKind::Datagram,
-                &HashMap::from_iter([
-                    ("PORT".to_string(), "2048".to_string()),
-                    ("FROM_PORT".to_string(), "hello, world".to_string()),
-                ]),
-            )
-            .is_ok());
+        assert!(SessionConfig::from_options(
+            SessionKind::Datagram,
+            &HashMap::from_iter([
+                ("PORT".to_string(), "2048".to_string()),
+                ("FROM_PORT".to_string(), "hello, world".to_string()),
+            ]),
+            true,
+        )
+        .is_err());
     }
 
     #[test]
     fn add_listener_same_pair_already_taken() {
         let (mut manager, _rx) = manager(SessionKind::Primary, HashMap::new());
-        assert!(manager
-            .add_listener(
-                SessionKind::Datagram,
-                &HashMap::from_iter([("PORT".to_string(), "1337".to_string())]),
-            )
-            .is_ok());
+        let config1 = config(
+            SessionKind::Datagram,
+            HashMap::from_iter([("PORT".to_string(), "1337".to_string())]),
+        );
+        assert!(manager.add_listener("sub1".into(), &config1).is_ok());
 
-        assert!(manager
-            .add_listener(
-                SessionKind::Datagram,
-                &HashMap::from_iter([("PORT".to_string(), "2048".to_string())]),
-            )
-            .is_err());
+        let config2 = config(
+            SessionKind::Datagram,
+            HashMap::from_iter([("PORT".to_string(), "2048".to_string())]),
+        );
+        assert!(manager.add_listener("sub2".into(), &config2).is_err());
         assert_eq!(manager.listeners.get(&(17, 0)).unwrap().udp_port, 1337);
     }
 
@@ -616,38 +566,35 @@ mod tests {
     fn same_port_different_protocol_is_allowed() {
         let (mut manager, _rx) = manager(SessionKind::Primary, HashMap::new());
 
-        assert!(manager
-            .add_listener(
-                SessionKind::Datagram,
-                &HashMap::from_iter([("PORT".to_string(), "1337".to_string())]),
-            )
-            .is_ok());
-        assert!(manager
-            .add_listener(
-                SessionKind::Anonymous,
-                &HashMap::from_iter([
-                    ("PORT".to_string(), "2048".to_string()),
-                    ("LISTEN_PROTOCOL".to_string(), "18".to_string()),
-                ]),
-            )
-            .is_ok());
+        let config1 = config(
+            SessionKind::Datagram,
+            HashMap::from_iter([("PORT".to_string(), "1337".to_string())]),
+        );
+        assert!(manager.add_listener("sub1".into(), &config1).is_ok());
+        let config2 = config(
+            SessionKind::Anonymous,
+            HashMap::from_iter([
+                ("PORT".to_string(), "2048".to_string()),
+                ("LISTEN_PROTOCOL".to_string(), "18".to_string()),
+            ]),
+        );
+        assert!(manager.add_listener("sub2".into(), &config2).is_ok());
         assert_eq!(manager.listeners.len(), 2);
     }
 
     #[test]
     fn raw_listener_prefixes_protocol_and_ports() {
-        let (mut manager, mut rx) = manager(SessionKind::Primary, HashMap::new());
-        assert!(manager
-            .add_listener(
-                SessionKind::Anonymous,
-                &HashMap::from_iter([
-                    ("PORT".to_string(), "2048".to_string()),
-                    ("LISTEN_PROTOCOL".to_string(), "0".to_string()),
-                    ("LISTEN_PORT".to_string(), "0".to_string()),
-                    ("HEADER".to_string(), "true".to_string()),
-                ]),
-            )
-            .is_ok());
+        let (mut manager, rx) = manager(SessionKind::Primary, HashMap::new());
+        let config = config(
+            SessionKind::Anonymous,
+            HashMap::from_iter([
+                ("PORT".to_string(), "2048".to_string()),
+                ("LISTEN_PROTOCOL".to_string(), "0".to_string()),
+                ("LISTEN_PORT".to_string(), "0".to_string()),
+                ("HEADER".to_string(), "true".to_string()),
+            ]),
+        );
+        assert!(manager.add_listener("sub".into(), &config).is_ok());
 
         assert!(manager
             .on_datagram(I2cpPayload {
@@ -666,7 +613,7 @@ mod tests {
     #[test]
     fn sam_3_1_datagram_omits_port_fields() {
         let (destination, signing_key) = Destination::random();
-        let (tx, mut rx) = channel(16);
+        let (tx, rx) = channel(16);
         let mut manager = DatagramManager::<MockRuntime>::new(
             destination,
             tx,
@@ -676,16 +623,15 @@ mod tests {
             SamVersion::V31,
         );
 
-        assert!(manager
-            .add_listener(
-                SessionKind::Anonymous,
-                &HashMap::from_iter([
-                    ("PORT".to_string(), "2048".to_string()),
-                    ("LISTEN_PROTOCOL".to_string(), "0".to_string()),
-                    ("HEADER".to_string(), "true".to_string()),
-                ]),
-            )
-            .is_ok());
+        let config = config(
+            SessionKind::Anonymous,
+            HashMap::from_iter([
+                ("PORT".to_string(), "2048".to_string()),
+                ("LISTEN_PROTOCOL".to_string(), "0".to_string()),
+                ("HEADER".to_string(), "true".to_string()),
+            ]),
+        );
+        assert!(manager.add_listener("sub".into(), &config).is_ok());
         assert!(manager
             .on_datagram(I2cpPayload {
                 dst_port: 7,
@@ -703,19 +649,23 @@ mod tests {
     fn listener_precedence() {
         let (mut manager, _rx) = manager(SessionKind::Primary, HashMap::new());
 
-        for (kind, protocol, port) in [
+        for (i, (kind, protocol, port)) in [
             (SessionKind::Anonymous, "18", "18"),
             (SessionKind::Datagram, "17", "17"),
             (SessionKind::Anonymous, "18", "0"),
             (SessionKind::Anonymous, "0", "17"),
             (SessionKind::Anonymous, "0", "0"),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let mut options = HashMap::from_iter([("PORT".to_string(), "1000".to_string())]);
             if kind == SessionKind::Anonymous {
                 options.insert("LISTEN_PROTOCOL".to_string(), protocol.to_string());
             }
             options.insert("LISTEN_PORT".to_string(), port.to_string());
-            assert!(manager.add_listener(kind, &options).is_ok());
+            let config = config(kind, options);
+            assert!(manager.add_listener(format!("sub{i}").into(), &config).is_ok());
         }
 
         fn id(listener: &DatagramListener) -> (u8, u16) {
@@ -724,7 +674,6 @@ mod tests {
 
         assert_eq!(id(manager.find_listener(17, 17).unwrap()), (17, 17));
         assert_eq!(id(manager.find_listener(222, 17).unwrap()), (0, 17));
-        // protocol 18 matches the protocol+any-port listener before the any-protocol+port one
         assert_eq!(id(manager.find_listener(18, 17).unwrap()), (18, 0));
         assert_eq!(id(manager.find_listener(222, 99).unwrap()), (0, 0));
         assert_eq!(id(manager.find_listener(17, 18).unwrap()), (0, 0));
