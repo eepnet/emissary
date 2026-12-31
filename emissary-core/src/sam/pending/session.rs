@@ -39,6 +39,11 @@ use thingbuf::mpsc::{Receiver, Sender};
 use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 use core::time::Duration;
 
+#[cfg(feature = "std")]
+use parking_lot::RwLock;
+#[cfg(feature = "no_std")]
+use spin::rwlock::RwLock;
+
 /// Logging target for the file.
 const LOG_TARGET: &str = "emissary::sam::pending::session";
 
@@ -91,6 +96,9 @@ pub struct SamSessionContext<R: Runtime> {
 
     /// Tunnel pool handle.
     pub tunnel_pool_handle: TunnelPoolHandle,
+
+    /// Globally reserved session IDs.
+    pub session_ids: Arc<RwLock<HashSet<Arc<str>>>>,
 }
 
 /// Pending SAMv3 sessions.
@@ -145,6 +153,9 @@ pub struct PendingSamSession<R: Runtime> {
     ///
     /// Resolves to a `TunnelPoolHandle` once the pool has been built.
     tunnel_pool_future: BoxFuture<'static, TunnelPoolHandle>,
+
+    /// Globally reserved session IDs.
+    session_ids: Arc<RwLock<HashSet<Arc<str>>>>,
 }
 
 impl<R: Runtime> PendingSamSession<R> {
@@ -163,6 +174,7 @@ impl<R: Runtime> PendingSamSession<R> {
         event_handle: EventHandle<R>,
         profile_storage: ProfileStorage<R>,
         sub_session_tx: Option<Sender<SubSessionCommand>>,
+        session_ids: Arc<RwLock<HashSet<Arc<str>>>>,
     ) -> Self {
         Self {
             address_book,
@@ -180,6 +192,7 @@ impl<R: Runtime> PendingSamSession<R> {
             socket,
             sub_session_tx,
             tunnel_pool_future,
+            session_ids,
         }
     }
 
@@ -278,6 +291,7 @@ impl<R: Runtime> PendingSamSession<R> {
             socket: self.socket,
             sub_session_tx: self.sub_session_tx,
             tunnel_pool_handle,
+            session_ids: self.session_ids,
         })
     }
 }

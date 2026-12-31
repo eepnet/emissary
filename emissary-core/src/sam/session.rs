@@ -26,7 +26,7 @@ use crate::{
     protocol::Protocol,
     runtime::{AddressBook, JoinSet, Runtime},
     sam::{
-        parser::{DestinationContext, SamCommand, SessionKind},
+        parser::{DestinationContext, SamCommand, SessionConfig, SessionKind},
         pending::session::SamSessionContext,
         protocol::{
             datagram::DatagramManager,
@@ -43,8 +43,13 @@ use crate::{
 
 use bytes::{BufMut, Bytes, BytesMut};
 use futures::StreamExt;
-use hashbrown::HashMap;
+use hashbrown::{HashMap, HashSet};
 use thingbuf::mpsc::{Receiver, Sender};
+
+#[cfg(feature = "std")]
+use parking_lot::RwLock;
+#[cfg(feature = "no_std")]
+use spin::rwlock::RwLock;
 
 use alloc::{
     boxed::Box,
@@ -124,6 +129,9 @@ pub struct SamSession<R: Runtime> {
     /// Session kind.
     session_kind: SamSessionKind,
 
+    /// Globally reserved session IDs.
+    session_ids: Arc<RwLock<HashSet<Arc<str>>>>,
+
     /// Signing key.
     signing_key: SigningPrivateKey,
 
@@ -161,6 +169,7 @@ impl<R: Runtime> SamSession<R> {
             receiver,
             session_id,
             session_kind,
+            session_ids,
             sub_session_tx,
             tunnel_pool_handle,
         } = context;
@@ -275,6 +284,7 @@ impl<R: Runtime> SamSession<R> {
             pending_outbound: HashMap::new(),
             receiver,
             session_id,
+            session_ids,
             session_kind: match session_kind {
                 SessionKind::Stream => SamSessionKind::Stream,
                 SessionKind::Datagram => SamSessionKind::Datagram {
@@ -1046,15 +1056,6 @@ impl<R: Runtime> SamSession<R> {
     }
 
     /// Attempt to create new sub-session.
-    ///
-    /// The sub-session is rejected if [`SamSessionKind`] is not `Primary`, if there already exists
-    /// a sub-session with the same session ID or if [`SamServer`] fails to send the sub-session ->
-    /// primary session ID mapping to [`SamServer`].
-    ///
-    /// On success, the sub-session ID is added to the list of sub-sessions the primary session has.
-    ///
-    /// Returns a message indicating whether the sub-session was created successfully, which must be
-    /// sent to the client.
     fn on_create_sub_session(
         &mut self,
         session_id: Arc<str>,
@@ -1073,16 +1074,49 @@ impl<R: Runtime> SamSession<R> {
             return b"SESSION STATUS RESULT=I2P_ERROR MESSAGE=\"not a primary session\"\n".to_vec();
         };
 
-        if let Some(session_kind) = sub_sessions.get(&session_id) {
+        if sub_sessions.contains_key(&session_id) {
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = %self.session_id,
                 sub_session_id = %session_id,
-                ?session_kind,
                 "duplicate sub-session id",
             );
 
-            return b"SESSION STATUS RESULT=DUPLICATE_ID\n".to_vec();
+            return b"SESSION STATUS RESULT=DUPLICATED_ID\n".to_vec();
+        }
+
+        let Ok(config) = SessionConfig::from_options(session_kind, &options, true) else {
+            return b"SESSION STATUS RESULT=I2P_ERROR MESSAGE=\"invalid session configuration\"\n"
+                .to_vec();
+        };
+
+        // Reserve the ID globally before registering the sub-session.
+        {
+            let mut ids = self.session_ids.write();
+
+            if ids.contains(&session_id) {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    session_id = %self.session_id,
+                    sub_session_id = %session_id,
+                    "duplicate sub-session id",
+                );
+
+                return b"SESSION STATUS RESULT=DUPLICATED_ID\n".to_vec();
+            }
+
+            ids.insert(Arc::clone(&session_id));
+        }
+
+        // if session kind indicated datagrams, attempt to add listener into `DatagramManager`
+        if core::matches!(
+            session_kind,
+            SessionKind::Datagram | SessionKind::Anonymous | SessionKind::Datagram2
+        ) {
+            if let Err(()) = self.datagram_manager.add_listener(options.clone()) {
+                self.session_ids.write().remove(&session_id);
+                return b"SESSION STATUS RESULT=I2P_ERROR MESSAGE=\"invalid datagram configuration\"\n".to_vec();
+            }
         }
 
         // `sub_session_tx` must exist since the session kind is `Primary`
@@ -1103,17 +1137,8 @@ impl<R: Runtime> SamSession<R> {
                 "failed register sub-session to sam server",
             );
 
+            self.session_ids.write().remove(&session_id);
             return b"SESSION STATUS RESULT=I2P_ERROR MESSAGE=\"internal error\"\n".to_vec();
-        }
-
-        // if session kind indicated datagrams, attempt to add listener into `DatagramManager`
-        if core::matches!(
-            session_kind,
-            SessionKind::Datagram | SessionKind::Anonymous | SessionKind::Datagram2
-        ) {
-            if let Err(()) = self.datagram_manager.add_listener(options) {
-                return b"SESSION STATUS RESULT=I2P_ERROR MESSAGE=\"invalid datagram configuration\"\n".to_vec();
-            }
         }
 
         tracing::debug!(
@@ -1124,9 +1149,40 @@ impl<R: Runtime> SamSession<R> {
             "create new sub-session",
         );
 
-        sub_sessions.insert(Arc::clone(&session_id), session_kind);
+        sub_sessions.insert(Arc::clone(&session_id), config);
 
         format!("SESSION STATUS RESULT=OK ID=\"{session_id}\" MESSAGE=\"ADD {session_id}\"\n")
+            .as_bytes()
+            .to_vec()
+    }
+
+    /// Remove an existing sub-session.
+    fn on_remove_sub_session(&mut self, session_id: Arc<str>) -> Vec<u8> {
+        let SamSessionKind::Primary { sub_sessions } = &mut self.session_kind else {
+            return b"SESSION STATUS RESULT=I2P_ERROR MESSAGE=\"not a primary session\"\n".to_vec();
+        };
+
+        if sub_sessions.remove(&session_id).is_none() {
+            return b"SESSION STATUS RESULT=I2P_ERROR MESSAGE=\"sub-session not found\"\n".to_vec();
+        }
+
+        self.session_ids.write().remove(&session_id);
+
+        if let Some(tx) = &self.sub_session_tx {
+            if let Err(error) = tx.try_send(SubSessionCommand::Remove {
+                sub_session_id: Arc::clone(&session_id),
+            }) {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    session_id = %self.session_id,
+                    sub_session_id = %session_id,
+                    ?error,
+                    "failed to remove sub-session from sam server",
+                );
+            }
+        }
+
+        format!("SESSION STATUS RESULT=OK ID=\"{session_id}\" MESSAGE=\"REMOVE {session_id}\"\n")
             .as_bytes()
             .to_vec()
     }
@@ -1165,6 +1221,17 @@ impl<R: Runtime> Future for SamSession<R> {
                 } => {
                     let message =
                         self.on_create_sub_session(Arc::from(session_id), session_kind, options);
+
+                    if let Some(socket) = &mut self.socket {
+                        socket.send_message(message);
+
+                        if let Some(waker) = self.waker.take() {
+                            waker.wake_by_ref();
+                        }
+                    }
+                }
+                SamCommand::RemoveSubSession { session_id } => {
+                    let message = self.on_remove_sub_session(Arc::from(session_id));
 
                     if let Some(socket) = &mut self.socket {
                         socket.send_message(message);
@@ -1488,6 +1555,7 @@ mod tests {
                 socket,
                 sub_session_tx: Some(sub_tx),
                 tunnel_pool_handle,
+                session_ids: Arc::new(RwLock::new(HashSet::new())),
             }),
             TestSessionContext {
                 client_socket,
@@ -1517,7 +1585,10 @@ mod tests {
 
         if let SamSessionKind::Primary { sub_sessions } = &session.session_kind {
             assert!(sub_sessions.contains_key("sub1"));
-            assert_eq!(sub_sessions.get("sub1"), Some(&SessionKind::Stream));
+            assert_eq!(
+                sub_sessions.get("sub1").map(|config| config.kind),
+                Some(SessionKind::Stream)
+            );
         }
     }
 
@@ -1534,7 +1605,7 @@ mod tests {
         // Try to create duplicate
         let result =
             session.on_create_sub_session("sub1".into(), SessionKind::Stream, HashMap::new());
-        assert!(String::from_utf8_lossy(&result).contains("DUPLICATE_ID"));
+        assert!(String::from_utf8_lossy(&result).contains("DUPLICATED_ID"));
     }
 
     #[tokio::test]
@@ -1563,7 +1634,10 @@ mod tests {
 
         if let SamSessionKind::Primary { sub_sessions } = &session.session_kind {
             assert!(sub_sessions.contains_key("sub1"));
-            assert_eq!(sub_sessions.get("sub1"), Some(&SessionKind::Datagram));
+            assert_eq!(
+                sub_sessions.get("sub1").map(|config| config.kind),
+                Some(SessionKind::Datagram)
+            );
         }
     }
 
@@ -1603,9 +1677,18 @@ mod tests {
         // Verify all subsessions were registered
         if let SamSessionKind::Primary { sub_sessions } = &session.session_kind {
             assert_eq!(sub_sessions.len(), 3);
-            assert_eq!(sub_sessions.get("sub1"), Some(&SessionKind::Datagram));
-            assert_eq!(sub_sessions.get("sub2"), Some(&SessionKind::Datagram));
-            assert_eq!(sub_sessions.get("sub3"), Some(&SessionKind::Datagram));
+            assert_eq!(
+                sub_sessions.get("sub1").map(|config| config.kind),
+                Some(SessionKind::Datagram)
+            );
+            assert_eq!(
+                sub_sessions.get("sub2").map(|config| config.kind),
+                Some(SessionKind::Datagram)
+            );
+            assert_eq!(
+                sub_sessions.get("sub3").map(|config| config.kind),
+                Some(SessionKind::Datagram)
+            );
         }
 
         // Try to create subsession with duplicate FROM_PORT (should fail)
@@ -1651,7 +1734,10 @@ mod tests {
         // Verify only the first subsession was registered
         if let SamSessionKind::Primary { sub_sessions } = &session.session_kind {
             assert_eq!(sub_sessions.len(), 1);
-            assert_eq!(sub_sessions.get("sub1"), Some(&SessionKind::Datagram));
+            assert_eq!(
+                sub_sessions.get("sub1").map(|config| config.kind),
+                Some(SessionKind::Datagram)
+            );
         }
     }
 

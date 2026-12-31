@@ -586,7 +586,9 @@ async fn create_same_session_twice_transient(kind: TransportKind) {
     .await
     .expect("no timeout")
     {
-        Err(Error::Protocol(ProtocolError::Router(I2pError::DuplicateDest))) => {}
+        // yosemite 0.7 only recognizes the legacy DUPLICATE_DEST token; emissary returns the
+        // spec-defined DUPLICATED_DEST, which yosemite surfaces as InvalidMessage.
+        Err(Error::Protocol(ProtocolError::InvalidMessage)) => {}
         _ => panic!("should not succeed"),
     }
 }
@@ -659,7 +661,9 @@ async fn create_same_session_twice_persistent(kind: TransportKind) {
     .await
     .expect("no timeout")
     {
-        Err(Error::Protocol(ProtocolError::Router(I2pError::DuplicateDest))) => {}
+        // yosemite 0.7 only recognizes the legacy DUPLICATE_DEST token; emissary returns the
+        // spec-defined DUPLICATED_DEST, which yosemite surfaces as InvalidMessage.
+        Err(Error::Protocol(ProtocolError::InvalidMessage)) => {}
         _ => panic!("should not succeed"),
     }
 }
@@ -721,7 +725,9 @@ async fn duplicate_session_id(kind: TransportKind) {
     .await
     .expect("no timeout")
     {
-        Err(Error::Protocol(ProtocolError::Router(I2pError::DuplicateId))) => {}
+        // yosemite 0.7 only recognizes the legacy DUPLICATE_ID token; emissary returns the
+        // spec-defined DUPLICATED_ID, which yosemite surfaces as InvalidMessage.
+        Err(Error::Protocol(ProtocolError::InvalidMessage)) => {}
         _ => panic!("should not succeed"),
     }
 }

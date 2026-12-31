@@ -21,7 +21,10 @@ use crate::{
     primitives::{Destination as Dest, DestinationId, Mapping},
     protocol::Protocol,
     runtime::Runtime,
-    sam::{parser::SessionKind, socket::SamSocket},
+    sam::{
+        parser::{SessionConfig, SessionKind},
+        socket::SamSocket,
+    },
 };
 
 use hashbrown::HashMap;
@@ -179,7 +182,7 @@ pub enum SamSessionKind {
     /// [`SamSession`] is configured to be a primary sessions, supporting multiple sub-sessions.
     Primary {
         /// Registered sub-sessions.
-        sub_sessions: HashMap<Arc<str>, SessionKind>,
+        sub_sessions: HashMap<Arc<str>, SessionConfig>,
     },
 
     /// [`SamSession`] is configured to be a stream session.
@@ -203,7 +206,7 @@ impl SamSessionKind {
             Self::Datagram { .. } => false,
             Self::Primary { sub_sessions } => sub_sessions
                 .get(session_id)
-                .is_some_and(|kind| core::matches!(kind, SessionKind::Stream)),
+                .is_some_and(|config| core::matches!(config.kind, SessionKind::Stream)),
         }
     }
 
@@ -215,9 +218,9 @@ impl SamSessionKind {
         match self {
             Self::Stream => false,
             Self::Datagram { .. } => true,
-            Self::Primary { sub_sessions } => sub_sessions.get(session_id).is_some_and(|kind| {
+            Self::Primary { sub_sessions } => sub_sessions.get(session_id).is_some_and(|config| {
                 core::matches!(
-                    kind,
+                    config.kind,
                     SessionKind::Datagram | SessionKind::Anonymous | SessionKind::Datagram2,
                 )
             }),
@@ -236,14 +239,15 @@ impl SamSessionKind {
                 SessionKind::Datagram2 => Protocol::Datagram2,
                 _ => unreachable!(),
             },
-            Self::Primary { sub_sessions } => match sub_sessions.get(session_id).expect("to exist")
-            {
-                SessionKind::Stream => Protocol::Streaming,
-                SessionKind::Datagram => Protocol::Datagram,
-                SessionKind::Anonymous => Protocol::Anonymous,
-                SessionKind::Datagram2 => Protocol::Datagram2,
-                _ => unreachable!(),
-            },
+            Self::Primary { sub_sessions } => {
+                match sub_sessions.get(session_id).expect("to exist").kind {
+                    SessionKind::Stream => Protocol::Streaming,
+                    SessionKind::Datagram => Protocol::Datagram,
+                    SessionKind::Anonymous => Protocol::Anonymous,
+                    SessionKind::Datagram2 => Protocol::Datagram2,
+                    _ => unreachable!(),
+                }
+            }
         }
     }
 }
