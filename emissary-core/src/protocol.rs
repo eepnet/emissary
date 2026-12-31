@@ -59,6 +59,13 @@ impl Protocol {
     }
 }
 
+/// Returns whether `protocol` may be configured as a RAW application protocol.
+///
+/// The SAM specification reserves streaming and datagram protocol numbers from RAW sessions.
+pub const fn is_valid_raw_protocol(protocol: u8) -> bool {
+    !matches!(protocol, 6 | 17 | 19 | 20)
+}
+
 impl From<Protocol> for u8 {
     fn from(protocol: Protocol) -> Self {
         protocol.as_u8()

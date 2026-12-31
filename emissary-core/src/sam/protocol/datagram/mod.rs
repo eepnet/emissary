@@ -21,7 +21,7 @@ use crate::{
     error::Error,
     i2cp::I2cpPayload,
     primitives::{DatagramFlags, Destination, Mapping, OfflineSignature},
-    protocol::Protocol,
+    protocol::{is_valid_raw_protocol, Protocol},
     runtime::Runtime,
     sam::parser::{SamVersion, SessionConfig, SessionKind},
 };
@@ -124,6 +124,12 @@ impl<R: Runtime> DatagramManager<R> {
         let udp_port = config.udp_port.ok_or(())?;
 
         if core::matches!(config.kind, SessionKind::Primary | SessionKind::Stream) {
+            return Err(());
+        }
+
+        if core::matches!(config.kind, SessionKind::Anonymous)
+            && !is_valid_raw_protocol(config.listen_protocol)
+        {
             return Err(());
         }
 
