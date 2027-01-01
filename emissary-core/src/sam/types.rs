@@ -19,9 +19,11 @@
 use crate::{
     crypto::{StaticPrivateKey, StaticPublicKey},
     primitives::{Destination as Dest, DestinationId, Mapping},
-    protocol::Protocol,
     runtime::Runtime,
-    sam::{parser::SessionKind, socket::SamSocket},
+    sam::{
+        parser::{SessionConfig, SessionKind},
+        socket::SamSocket,
+    },
 };
 
 use hashbrown::HashMap;
@@ -161,7 +163,22 @@ pub struct PendingSession<R: Runtime> {
     /// Pending datagrams.
     ///
     /// Only set if there are pending datagrams for the remote destination.
-    pub datagrams: Option<(Dest, Vec<(Protocol, Vec<u8>, Option<Mapping>)>)>,
+    pub datagrams: Option<(Dest, Vec<PendingDatagram>)>,
+}
+
+/// Pending outbound datagram.
+pub struct PendingDatagram {
+    /// I2CP protocol byte.
+    pub protocol: u8,
+
+    /// I2CP source port.
+    pub from_port: u16,
+
+    /// I2CP destination port.
+    pub to_port: u16,
+
+    /// Serialized datagram.
+    pub datagram: Vec<u8>,
 }
 
 impl<R: Runtime> PendingSession<R> {
@@ -179,7 +196,7 @@ pub enum SamSessionKind {
     /// [`SamSession`] is configured to be a primary sessions, supporting multiple sub-sessions.
     Primary {
         /// Registered sub-sessions.
-        sub_sessions: HashMap<Arc<str>, SessionKind>,
+        sub_sessions: HashMap<Arc<str>, SessionConfig>,
     },
 
     /// [`SamSession`] is configured to be a stream session.
@@ -203,47 +220,51 @@ impl SamSessionKind {
             Self::Datagram { .. } => false,
             Self::Primary { sub_sessions } => sub_sessions
                 .get(session_id)
-                .is_some_and(|kind| core::matches!(kind, SessionKind::Stream)),
+                .is_some_and(|config| core::matches!(config.kind, SessionKind::Stream)),
         }
     }
 
-    /// Does [`SamSession`] support datagrams.
-    ///
-    /// `session_id` is the ID that the client gave when it sent the command and it's either the ID
-    /// that was given in `SESSION CREATE` or a ID of the sub-session given in `SESSION ADD`.
-    pub fn supports_datagrams(&self, session_id: &Arc<str>) -> bool {
+    /// Get the registered configuration for a PRIMARY sub-session.
+    pub fn session_config(&self, session_id: &Arc<str>) -> Option<&SessionConfig> {
         match self {
-            Self::Stream => false,
-            Self::Datagram { .. } => true,
-            Self::Primary { sub_sessions } => sub_sessions.get(session_id).is_some_and(|kind| {
-                core::matches!(
-                    kind,
-                    SessionKind::Datagram | SessionKind::Anonymous | SessionKind::Datagram2,
-                )
-            }),
+            Self::Primary { sub_sessions } => sub_sessions.get(session_id),
+            _ => None,
         }
     }
 
-    /// Convert [`SamSessionKind`] into [`Protocol`].
+    /// Get the datagram style for `session_id`, if the session supports datagrams.
+    pub fn datagram_kind(&self, session_id: &Arc<str>) -> Option<SessionKind> {
+        match self {
+            Self::Stream => None,
+            Self::Datagram { kind } => Some(*kind),
+            Self::Primary { sub_sessions } => sub_sessions
+                .get(session_id)
+                .filter(|config| {
+                    core::matches!(
+                        config.kind,
+                        SessionKind::Datagram | SessionKind::Anonymous | SessionKind::Datagram2,
+                    )
+                })
+                .map(|config| config.kind),
+        }
+    }
+
+    /// Convert [`SamSessionKind`] into an I2CP protocol byte.
     ///
     /// Panics if [`SamSessionKind`] is `Primary` and `session_id` doesn't exist.
-    pub fn as_protocol(&self, session_id: &Arc<str>) -> Protocol {
-        match self {
-            Self::Stream => Protocol::Streaming,
-            Self::Datagram { kind } => match kind {
-                SessionKind::Datagram => Protocol::Datagram,
-                SessionKind::Anonymous => Protocol::Anonymous,
-                SessionKind::Datagram2 => Protocol::Datagram2,
-                _ => unreachable!(),
-            },
-            Self::Primary { sub_sessions } => match sub_sessions.get(session_id).expect("to exist")
-            {
-                SessionKind::Stream => Protocol::Streaming,
-                SessionKind::Datagram => Protocol::Datagram,
-                SessionKind::Anonymous => Protocol::Anonymous,
-                SessionKind::Datagram2 => Protocol::Datagram2,
-                _ => unreachable!(),
-            },
+    pub fn as_protocol(&self, session_id: &Arc<str>) -> u8 {
+        let kind = match self {
+            Self::Stream => return crate::protocol::Protocol::Streaming.as_u8(),
+            Self::Datagram { kind } => kind,
+            Self::Primary { sub_sessions } => &sub_sessions.get(session_id).expect("to exist").kind,
+        };
+
+        match kind {
+            SessionKind::Stream => crate::protocol::Protocol::Streaming.as_u8(),
+            SessionKind::Datagram => crate::protocol::Protocol::Datagram.as_u8(),
+            SessionKind::Anonymous => crate::protocol::Protocol::Anonymous.as_u8(),
+            SessionKind::Datagram2 => crate::protocol::Protocol::Datagram2.as_u8(),
+            SessionKind::Primary => unreachable!(),
         }
     }
 }

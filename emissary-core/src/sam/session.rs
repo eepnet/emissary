@@ -23,10 +23,10 @@ use crate::{
     events::EventHandle,
     i2cp::{I2cpPayload, I2cpPayloadBuilder},
     primitives::{Destination as Dest, DestinationId, LeaseSet2, LeaseSet2Header, Mapping},
-    protocol::Protocol,
+    protocol::{is_valid_raw_protocol, Protocol},
     runtime::{AddressBook, JoinSet, Runtime},
     sam::{
-        parser::{DestinationContext, SamCommand, SessionKind},
+        parser::{DestinationContext, SamCommand, SamVersion, SessionConfig, SessionKind},
         pending::session::SamSessionContext,
         protocol::{
             datagram::DatagramManager,
@@ -34,8 +34,8 @@ use crate::{
         },
         socket::SamSocket,
         types::{
-            PendingSession, PendingSessionState, PublicKeyContext, SamSessionCommand,
-            SamSessionCommandRecycle, SamSessionKind,
+            PendingDatagram, PendingSession, PendingSessionState, PublicKeyContext,
+            SamSessionCommand, SamSessionCommandRecycle, SamSessionKind,
         },
         SubSessionCommand,
     },
@@ -43,8 +43,13 @@ use crate::{
 
 use bytes::{BufMut, Bytes, BytesMut};
 use futures::StreamExt;
-use hashbrown::HashMap;
+use hashbrown::{HashMap, HashSet};
 use thingbuf::mpsc::{Receiver, Sender};
+
+#[cfg(feature = "std")]
+use parking_lot::RwLock;
+#[cfg(feature = "no_std")]
+use spin::rwlock::RwLock;
 
 use alloc::{
     boxed::Box,
@@ -63,6 +68,16 @@ use core::{
 
 /// Logging target for the file.
 const LOG_TARGET: &str = "emissary::sam::session";
+
+/// Parse an optional `u16` option from a datagram options mapping.
+fn datagram_option_u16(options: &Option<Mapping>, key: &'static str) -> Option<u16> {
+    options.as_ref().and_then(|options| options.get(&key.into()))?.parse().ok()
+}
+
+/// Parse an optional `u8` option from a datagram options mapping.
+fn datagram_option_u8(options: &Option<Mapping>, key: &'static str) -> Option<u8> {
+    options.as_ref().and_then(|options| options.get(&key.into()))?.parse().ok()
+}
 
 /// Active SAMv3 session.
 pub struct SamSession<R: Runtime> {
@@ -124,6 +139,18 @@ pub struct SamSession<R: Runtime> {
     /// Session kind.
     session_kind: SamSessionKind,
 
+    /// Default I2CP source port for this session.
+    from_port: u16,
+
+    /// Default I2CP destination port for this session.
+    to_port: u16,
+
+    /// Default I2CP protocol byte for this session.
+    protocol: u8,
+
+    /// Globally reserved session IDs.
+    session_ids: Arc<RwLock<HashSet<Arc<str>>>>,
+
     /// Signing key.
     signing_key: SigningPrivateKey,
 
@@ -161,8 +188,10 @@ impl<R: Runtime> SamSession<R> {
             receiver,
             session_id,
             session_kind,
+            session_ids,
             sub_session_tx,
             tunnel_pool_handle,
+            version,
         } = context;
 
         let (session_destination, dest, privkey, public_key_context, signing_key) = {
@@ -257,6 +286,20 @@ impl<R: Runtime> SamSession<R> {
             format!("SESSION STATUS RESULT=OK DESTINATION={privkey}\n").as_bytes().to_vec(),
         );
 
+        let from_port =
+            options.get("FROM_PORT").and_then(|port| port.parse::<u16>().ok()).unwrap_or(0);
+        let to_port = options.get("TO_PORT").and_then(|port| port.parse::<u16>().ok()).unwrap_or(0);
+        let protocol = match session_kind {
+            SessionKind::Stream => Protocol::Streaming.as_u8(),
+            SessionKind::Datagram => Protocol::Datagram.as_u8(),
+            SessionKind::Datagram2 => Protocol::Datagram2.as_u8(),
+            SessionKind::Anonymous => options
+                .get("PROTOCOL")
+                .and_then(|protocol| protocol.parse::<u8>().ok())
+                .unwrap_or(Protocol::Anonymous.as_u8()),
+            SessionKind::Primary => 0,
+        };
+
         Self {
             address_book,
             datagram_manager: DatagramManager::new(
@@ -264,6 +307,8 @@ impl<R: Runtime> SamSession<R> {
                 datagram_tx,
                 options.clone(),
                 *signing_key.clone(),
+                session_kind,
+                version,
             ),
             dest: dest.clone(),
             destination: session_destination,
@@ -274,7 +319,8 @@ impl<R: Runtime> SamSession<R> {
             pending_host_lookups: HashMap::new(),
             pending_outbound: HashMap::new(),
             receiver,
-            session_id,
+            session_id: Arc::clone(&session_id),
+            session_ids,
             session_kind: match session_kind {
                 SessionKind::Stream => SamSessionKind::Stream,
                 SessionKind::Datagram => SamSessionKind::Datagram {
@@ -290,9 +336,24 @@ impl<R: Runtime> SamSession<R> {
                     sub_sessions: HashMap::new(),
                 },
             },
+            from_port,
+            to_port,
+            protocol,
             signing_key: *signing_key.clone(),
             socket: Some(socket),
-            stream_manager: StreamManager::new(dest, *signing_key),
+            stream_manager: {
+                let mut manager = StreamManager::new(
+                    dest,
+                    *signing_key,
+                    matches!(version, SamVersion::V32 | SamVersion::V33),
+                );
+
+                if core::matches!(session_kind, SessionKind::Stream) {
+                    let _ = manager.add_sub_session(Arc::clone(&session_id), 0);
+                }
+
+                manager
+            },
             sub_session_tx,
             waker: None,
         }
@@ -306,8 +367,13 @@ impl<R: Runtime> SamSession<R> {
         &mut self,
         destination_id: DestinationId,
         socket: Box<SamSocket<R>>,
-        options: HashMap<String, String>,
+        mut options: HashMap<String, String>,
     ) {
+        options
+            .entry("FROM_PORT".to_string())
+            .or_insert_with(|| self.from_port.to_string());
+        options.entry("TO_PORT".to_string()).or_insert_with(|| self.to_port.to_string());
+
         let handle = self.destination.routing_path_handle(destination_id.clone());
         let (stream_id, packet, delivery_style, src_port, dst_port) = self
             .stream_manager
@@ -366,6 +432,12 @@ impl<R: Runtime> SamSession<R> {
         options: HashMap<String, String>,
         session_id: Arc<str>,
     ) {
+        let session_id = if core::matches!(self.session_kind, SamSessionKind::Stream) {
+            Arc::clone(&self.session_id)
+        } else {
+            session_id
+        };
+
         if !self.session_kind.supports_streams(&session_id) {
             tracing::warn!(
                 target: LOG_TARGET,
@@ -376,6 +448,15 @@ impl<R: Runtime> SamSession<R> {
 
             return drop(socket);
         };
+
+        let mut options = options;
+        let config = self.session_kind.session_config(&session_id);
+        options.entry("FROM_PORT".to_string()).or_insert_with(|| {
+            config.map(|config| config.from_port).unwrap_or(self.from_port).to_string()
+        });
+        options.entry("TO_PORT".to_string()).or_insert_with(|| {
+            config.map(|config| config.to_port).unwrap_or(self.to_port).to_string()
+        });
 
         if destination_id == self.dest.id() {
             tracing::warn!(
@@ -438,6 +519,12 @@ impl<R: Runtime> SamSession<R> {
         options: HashMap<String, String>,
         session_id: Arc<str>,
     ) {
+        let session_id = if core::matches!(self.session_kind, SamSessionKind::Stream) {
+            Arc::clone(&self.session_id)
+        } else {
+            session_id
+        };
+
         if !self.session_kind.supports_streams(&session_id) {
             tracing::warn!(
                 target: LOG_TARGET,
@@ -449,13 +536,16 @@ impl<R: Runtime> SamSession<R> {
             return drop(socket);
         };
 
-        if let Err(error) = self.stream_manager.register_listener(ListenerKind::Ephemeral {
-            pending_routing_path_handle: self.destination.pending_routing_path_handle(),
-            socket,
-            silent: options
-                .get("SILENT")
-                .is_some_and(|value| value.parse::<bool>().unwrap_or(false)),
-        }) {
+        if let Err(error) = self.stream_manager.register_listener(
+            &session_id,
+            ListenerKind::Ephemeral {
+                pending_routing_path_handle: self.destination.pending_routing_path_handle(),
+                socket,
+                silent: options
+                    .get("SILENT")
+                    .is_some_and(|value| value.parse::<bool>().unwrap_or(false)),
+            },
+        ) {
             tracing::warn!(
                 target: LOG_TARGET,
                 ?error,
@@ -477,6 +567,12 @@ impl<R: Runtime> SamSession<R> {
         options: HashMap<String, String>,
         session_id: Arc<str>,
     ) {
+        let session_id = if core::matches!(self.session_kind, SamSessionKind::Stream) {
+            Arc::clone(&self.session_id)
+        } else {
+            session_id
+        };
+
         if !self.session_kind.supports_streams(&session_id) {
             tracing::warn!(
                 target: LOG_TARGET,
@@ -488,14 +584,17 @@ impl<R: Runtime> SamSession<R> {
             return drop(socket);
         };
 
-        if let Err(error) = self.stream_manager.register_listener(ListenerKind::Persistent {
-            pending_routing_path_handle: self.destination.pending_routing_path_handle(),
-            socket,
-            port,
-            silent: options
-                .get("SILENT")
-                .is_some_and(|value| value.parse::<bool>().unwrap_or(false)),
-        }) {
+        if let Err(error) = self.stream_manager.register_listener(
+            &session_id,
+            ListenerKind::Persistent {
+                pending_routing_path_handle: self.destination.pending_routing_path_handle(),
+                socket,
+                port,
+                silent: options
+                    .get("SILENT")
+                    .is_some_and(|value| value.parse::<bool>().unwrap_or(false)),
+            },
+        ) {
             tracing::warn!(
                 target: LOG_TARGET,
                 ?error,
@@ -515,7 +614,7 @@ impl<R: Runtime> SamSession<R> {
         session_id: Arc<str>,
         options: Option<Mapping>,
     ) {
-        if !self.session_kind.supports_datagrams(&session_id) {
+        let Some(kind) = self.session_kind.datagram_kind(&session_id) else {
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = %self.session_id,
@@ -523,7 +622,7 @@ impl<R: Runtime> SamSession<R> {
                 "session style doesn't support datagrams",
             );
             return;
-        }
+        };
 
         tracing::info!(
             target: LOG_TARGET,
@@ -532,24 +631,63 @@ impl<R: Runtime> SamSession<R> {
             style = ?self.session_kind,
             "send datagram",
         );
+
         let destination_id = destination.id();
-        let protocol = self.session_kind.as_protocol(&session_id);
+        let config = self.session_kind.session_config(&session_id);
+        let default_protocol = config.map(|config| config.protocol).unwrap_or_else(|| {
+            if core::matches!(kind, SessionKind::Anonymous) {
+                self.protocol
+            } else {
+                self.session_kind.as_protocol(&session_id)
+            }
+        });
+        let protocol = if core::matches!(kind, SessionKind::Anonymous) {
+            let protocol = datagram_option_u8(&options, "PROTOCOL").unwrap_or(default_protocol);
+
+            if !is_valid_raw_protocol(protocol) {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    session_id = %self.session_id,
+                    ?protocol,
+                    "dropping datagram with reserved RAW protocol",
+                );
+                return;
+            }
+
+            protocol
+        } else {
+            default_protocol
+        };
+        let from_port = datagram_option_u16(&options, "FROM_PORT")
+            .unwrap_or_else(|| config.map(|config| config.from_port).unwrap_or(self.from_port));
+        let to_port = datagram_option_u16(&options, "TO_PORT")
+            .unwrap_or_else(|| config.map(|config| config.to_port).unwrap_or(self.to_port));
+
+        let datagram = match kind {
+            SessionKind::Datagram => self.datagram_manager.make_datagram(datagram),
+            SessionKind::Datagram2 => self.datagram_manager.make_datagram2(
+                datagram,
+                &Sha256::new().update(&*destination).finalize(),
+                None,
+            ),
+            SessionKind::Anonymous => self.datagram_manager.make_anonymous(datagram),
+            _ => unreachable!(),
+        };
+
+        let pending = PendingDatagram {
+            protocol,
+            from_port,
+            to_port,
+            datagram: datagram.to_vec(),
+        };
 
         match self.destination.query_lease_set(&destination_id) {
             LeaseSetStatus::Found => {
-                let datagram = match protocol {
-                    Protocol::Anonymous => self.datagram_manager.make_anonymous(datagram),
-                    Protocol::Datagram => self.datagram_manager.make_datagram(datagram),
-                    Protocol::Datagram2 => self.datagram_manager.make_datagram2(
-                        datagram,
-                        &Sha256::new().update(&*destination).finalize(),
-                        options,
-                    ),
-                    Protocol::Streaming => unreachable!(),
-                };
-
-                if let Some(message) =
-                    I2cpPayloadBuilder::<R>::new(&datagram).with_protocol(protocol).build()
+                if let Some(message) = I2cpPayloadBuilder::<R>::new(&pending.datagram)
+                    .with_protocol(pending.protocol)
+                    .with_source_port(pending.from_port)
+                    .with_destination_port(pending.to_port)
+                    .build()
                 {
                     if let Err(error) = self
                         .destination
@@ -576,16 +714,16 @@ impl<R: Runtime> SamSession<R> {
                 match self.pending_outbound.get_mut(&destination_id) {
                     Some(PendingSession { datagrams, .. }) => match datagrams {
                         None => {
-                            *datagrams = Some((destination, vec![(protocol, datagram, options)]));
+                            *datagrams = Some((destination, vec![pending]));
                         }
-                        Some((_, datagrams)) => datagrams.push((protocol, datagram, options)),
+                        Some((_, datagrams)) => datagrams.push(pending),
                     },
                     None => {
                         self.pending_outbound.insert(
                             destination_id,
                             PendingSession {
                                 streams: Vec::new(),
-                                datagrams: Some((destination, vec![(protocol, datagram, options)])),
+                                datagrams: Some((destination, vec![pending])),
                             },
                         );
                     }
@@ -602,16 +740,16 @@ impl<R: Runtime> SamSession<R> {
                 match self.pending_outbound.get_mut(&destination_id) {
                     Some(PendingSession { datagrams, .. }) => match datagrams {
                         None => {
-                            *datagrams = Some((destination, vec![(protocol, datagram, options)]));
+                            *datagrams = Some((destination, vec![pending]));
                         }
-                        Some((_, datagrams)) => datagrams.push((protocol, datagram, options)),
+                        Some((_, datagrams)) => datagrams.push(pending),
                     },
                     None => {
                         self.pending_outbound.insert(
                             destination_id,
                             PendingSession {
                                 streams: Vec::new(),
-                                datagrams: Some((destination, vec![(protocol, datagram, options)])),
+                                datagrams: Some((destination, vec![pending])),
                             },
                         );
                     }
@@ -658,20 +796,12 @@ impl<R: Runtime> SamSession<R> {
             });
 
             if let Some((destination, datagrams)) = datagrams {
-                datagrams.into_iter().for_each(|(protocol, datagram, options)| {
-                    let datagram = match protocol {
-                        Protocol::Anonymous => self.datagram_manager.make_anonymous(datagram),
-                        Protocol::Datagram => self.datagram_manager.make_datagram(datagram),
-                        Protocol::Datagram2 => self.datagram_manager.make_datagram2(
-                            datagram,
-                            &Sha256::new().update(&*destination).finalize(),
-                            options,
-                        ),
-                        Protocol::Streaming => unreachable!(),
-                    };
-
-                    if let Some(message) =
-                        I2cpPayloadBuilder::<R>::new(&datagram).with_protocol(protocol).build()
+                datagrams.into_iter().for_each(|pending| {
+                    if let Some(message) = I2cpPayloadBuilder::<R>::new(&pending.datagram)
+                        .with_protocol(pending.protocol)
+                        .with_source_port(pending.from_port)
+                        .with_destination_port(pending.to_port)
+                        .build()
                     {
                         if let Err(error) = self.destination.send_message(
                             DeliveryStyle::Unspecified {
@@ -853,27 +983,24 @@ impl<R: Runtime> SamSession<R> {
                         "handle protocol payload",
                     );
 
-                    match payload.protocol {
-                        Protocol::Streaming => {
-                            if let Err(error) = self.stream_manager.on_packet(payload) {
-                                tracing::warn!(
-                                    target: LOG_TARGET,
-                                    session_id = ?self.session_id,
-                                    ?error,
-                                    "failed to handle streaming protocol packet",
-                                );
-                            }
+                    let protocol = payload.protocol;
+                    if protocol == Protocol::Streaming.as_u8() {
+                        if let Err(error) = self.stream_manager.on_packet(payload) {
+                            tracing::warn!(
+                                target: LOG_TARGET,
+                                session_id = ?self.session_id,
+                                ?error,
+                                "failed to handle streaming protocol packet",
+                            );
                         }
-                        protocol =>
-                            if let Err(error) = self.datagram_manager.on_datagram(payload) {
-                                tracing::warn!(
-                                    target: LOG_TARGET,
-                                    session_id = ?self.session_id,
-                                    ?protocol,
-                                    ?error,
-                                    "failed to handle datagram",
-                                );
-                            },
+                    } else if let Err(error) = self.datagram_manager.on_datagram(payload) {
+                        tracing::warn!(
+                            target: LOG_TARGET,
+                            session_id = ?self.session_id,
+                            ?protocol,
+                            ?error,
+                            "failed to handle datagram",
+                        );
                     }
                 }
                 None => tracing::warn!(
@@ -1046,15 +1173,6 @@ impl<R: Runtime> SamSession<R> {
     }
 
     /// Attempt to create new sub-session.
-    ///
-    /// The sub-session is rejected if [`SamSessionKind`] is not `Primary`, if there already exists
-    /// a sub-session with the same session ID or if [`SamServer`] fails to send the sub-session ->
-    /// primary session ID mapping to [`SamServer`].
-    ///
-    /// On success, the sub-session ID is added to the list of sub-sessions the primary session has.
-    ///
-    /// Returns a message indicating whether the sub-session was created successfully, which must be
-    /// sent to the client.
     fn on_create_sub_session(
         &mut self,
         session_id: Arc<str>,
@@ -1073,16 +1191,68 @@ impl<R: Runtime> SamSession<R> {
             return b"SESSION STATUS RESULT=I2P_ERROR MESSAGE=\"not a primary session\"\n".to_vec();
         };
 
-        if let Some(session_kind) = sub_sessions.get(&session_id) {
+        if sub_sessions.contains_key(&session_id) {
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = %self.session_id,
                 sub_session_id = %session_id,
-                ?session_kind,
                 "duplicate sub-session id",
             );
 
-            return b"SESSION STATUS RESULT=DUPLICATE_ID\n".to_vec();
+            return b"SESSION STATUS RESULT=DUPLICATED_ID\n".to_vec();
+        }
+
+        let Ok(config) = SessionConfig::from_options(session_kind, &options, true) else {
+            return b"SESSION STATUS RESULT=I2P_ERROR MESSAGE=\"invalid session configuration\"\n"
+                .to_vec();
+        };
+
+        if sub_sessions.values().any(|existing| {
+            existing.listen_protocol == config.listen_protocol
+                && existing.listen_port == config.listen_port
+        }) {
+            return b"SESSION STATUS RESULT=I2P_ERROR MESSAGE=\"duplicate listen protocol and port\"\n".to_vec();
+        }
+
+        // Reserve the ID globally before registering the sub-session.
+        {
+            let mut ids = self.session_ids.write();
+
+            if ids.contains(&session_id) {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    session_id = %self.session_id,
+                    sub_session_id = %session_id,
+                    "duplicate sub-session id",
+                );
+
+                return b"SESSION STATUS RESULT=DUPLICATED_ID\n".to_vec();
+            }
+
+            ids.insert(Arc::clone(&session_id));
+        }
+
+        if core::matches!(session_kind, SessionKind::Stream)
+            && self
+                .stream_manager
+                .add_sub_session(Arc::clone(&session_id), config.listen_port)
+                .is_err()
+        {
+            self.session_ids.write().remove(&session_id);
+            return b"SESSION STATUS RESULT=I2P_ERROR MESSAGE=\"duplicate stream listen port\"\n"
+                .to_vec();
+        }
+
+        // if session kind indicated datagrams, attempt to add listener into `DatagramManager`
+        if core::matches!(
+            session_kind,
+            SessionKind::Datagram | SessionKind::Anonymous | SessionKind::Datagram2
+        ) {
+            if let Err(()) = self.datagram_manager.add_listener(Arc::clone(&session_id), &config) {
+                self.stream_manager.remove_sub_session(&session_id);
+                self.session_ids.write().remove(&session_id);
+                return b"SESSION STATUS RESULT=I2P_ERROR MESSAGE=\"invalid datagram configuration\"\n".to_vec();
+            }
         }
 
         // `sub_session_tx` must exist since the session kind is `Primary`
@@ -1103,17 +1273,10 @@ impl<R: Runtime> SamSession<R> {
                 "failed register sub-session to sam server",
             );
 
+            self.datagram_manager.remove_listener(&session_id);
+            self.stream_manager.remove_sub_session(&session_id);
+            self.session_ids.write().remove(&session_id);
             return b"SESSION STATUS RESULT=I2P_ERROR MESSAGE=\"internal error\"\n".to_vec();
-        }
-
-        // if session kind indicated datagrams, attempt to add listener into `DatagramManager`
-        if core::matches!(
-            session_kind,
-            SessionKind::Datagram | SessionKind::Anonymous | SessionKind::Datagram2
-        ) {
-            if let Err(()) = self.datagram_manager.add_listener(options) {
-                return b"SESSION STATUS RESULT=I2P_ERROR MESSAGE=\"invalid datagram configuration\"\n".to_vec();
-            }
         }
 
         tracing::debug!(
@@ -1124,9 +1287,42 @@ impl<R: Runtime> SamSession<R> {
             "create new sub-session",
         );
 
-        sub_sessions.insert(Arc::clone(&session_id), session_kind);
+        sub_sessions.insert(Arc::clone(&session_id), config);
 
         format!("SESSION STATUS RESULT=OK ID=\"{session_id}\" MESSAGE=\"ADD {session_id}\"\n")
+            .as_bytes()
+            .to_vec()
+    }
+
+    /// Remove an existing sub-session.
+    fn on_remove_sub_session(&mut self, session_id: Arc<str>) -> Vec<u8> {
+        let SamSessionKind::Primary { sub_sessions } = &mut self.session_kind else {
+            return b"SESSION STATUS RESULT=I2P_ERROR MESSAGE=\"not a primary session\"\n".to_vec();
+        };
+
+        if sub_sessions.remove(&session_id).is_none() {
+            return b"SESSION STATUS RESULT=I2P_ERROR MESSAGE=\"sub-session not found\"\n".to_vec();
+        }
+
+        self.session_ids.write().remove(&session_id);
+        self.datagram_manager.remove_listener(&session_id);
+        self.stream_manager.remove_sub_session(&session_id);
+
+        if let Some(tx) = &self.sub_session_tx {
+            if let Err(error) = tx.try_send(SubSessionCommand::Remove {
+                sub_session_id: Arc::clone(&session_id),
+            }) {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    session_id = %self.session_id,
+                    sub_session_id = %session_id,
+                    ?error,
+                    "failed to remove sub-session from sam server",
+                );
+            }
+        }
+
+        format!("SESSION STATUS RESULT=OK ID=\"{session_id}\" MESSAGE=\"REMOVE {session_id}\"\n")
             .as_bytes()
             .to_vec()
     }
@@ -1165,6 +1361,17 @@ impl<R: Runtime> Future for SamSession<R> {
                 } => {
                     let message =
                         self.on_create_sub_session(Arc::from(session_id), session_kind, options);
+
+                    if let Some(socket) = &mut self.socket {
+                        socket.send_message(message);
+
+                        if let Some(waker) = self.waker.take() {
+                            waker.wake_by_ref();
+                        }
+                    }
+                }
+                SamCommand::RemoveSubSession { session_id } => {
+                    let message = self.on_remove_sub_session(Arc::from(session_id));
 
                     if let Some(socket) = &mut self.socket {
                         socket.send_message(message);
@@ -1488,6 +1695,8 @@ mod tests {
                 socket,
                 sub_session_tx: Some(sub_tx),
                 tunnel_pool_handle,
+                version: SamVersion::V32,
+                session_ids: Arc::new(RwLock::new(HashSet::new())),
             }),
             TestSessionContext {
                 client_socket,
@@ -1510,6 +1719,7 @@ mod tests {
         session.session_kind = SamSessionKind::Primary {
             sub_sessions: HashMap::new(),
         };
+        session.stream_manager.remove_sub_session("test");
 
         let result =
             session.on_create_sub_session("sub1".into(), SessionKind::Stream, HashMap::new());
@@ -1517,7 +1727,10 @@ mod tests {
 
         if let SamSessionKind::Primary { sub_sessions } = &session.session_kind {
             assert!(sub_sessions.contains_key("sub1"));
-            assert_eq!(sub_sessions.get("sub1"), Some(&SessionKind::Stream));
+            assert_eq!(
+                sub_sessions.get("sub1").map(|config| config.kind),
+                Some(SessionKind::Stream)
+            );
         }
     }
 
@@ -1527,6 +1740,7 @@ mod tests {
         session.session_kind = SamSessionKind::Primary {
             sub_sessions: HashMap::new(),
         };
+        session.stream_manager.remove_sub_session("test");
 
         // Create first sub-session
         let _ = session.on_create_sub_session("sub1".into(), SessionKind::Stream, HashMap::new());
@@ -1534,7 +1748,57 @@ mod tests {
         // Try to create duplicate
         let result =
             session.on_create_sub_session("sub1".into(), SessionKind::Stream, HashMap::new());
-        assert!(String::from_utf8_lossy(&result).contains("DUPLICATE_ID"));
+        assert!(String::from_utf8_lossy(&result).contains("DUPLICATED_ID"));
+    }
+
+    #[tokio::test]
+    async fn remove_sub_session() {
+        let (mut session, ctx) = create_session().await;
+        session.session_kind = SamSessionKind::Primary {
+            sub_sessions: HashMap::new(),
+        };
+        session.stream_manager.remove_sub_session("test");
+
+        let result =
+            session.on_create_sub_session("sub1".into(), SessionKind::Stream, HashMap::new());
+        assert!(String::from_utf8_lossy(&result).contains("RESULT=OK"));
+        assert!(matches!(
+            ctx.sub_rx.try_recv(),
+            Ok(SubSessionCommand::Add { .. })
+        ));
+
+        let result = session.on_remove_sub_session("sub1".into());
+        assert!(String::from_utf8_lossy(&result).contains("RESULT=OK"));
+
+        if let SamSessionKind::Primary { sub_sessions } = &session.session_kind {
+            assert!(!sub_sessions.contains_key("sub1"));
+        }
+        assert!(!session.session_ids.read().contains("sub1"));
+        assert!(matches!(
+            ctx.sub_rx.try_recv(),
+            Ok(SubSessionCommand::Remove { .. })
+        ));
+
+        let result = session.on_remove_sub_session("sub1".into());
+        assert!(String::from_utf8_lossy(&result).contains("I2P_ERROR"));
+    }
+
+    #[tokio::test]
+    async fn duplicate_global_sub_session_id() {
+        let (mut session, _ctx) = create_session().await;
+        session.session_kind = SamSessionKind::Primary {
+            sub_sessions: HashMap::new(),
+        };
+        session.stream_manager.remove_sub_session("test");
+        session.session_ids.write().insert("taken".into());
+
+        let result =
+            session.on_create_sub_session("taken".into(), SessionKind::Stream, HashMap::new());
+        assert!(String::from_utf8_lossy(&result).contains("DUPLICATED_ID"));
+
+        if let SamSessionKind::Primary { sub_sessions } = &session.session_kind {
+            assert!(!sub_sessions.contains_key("taken"));
+        }
     }
 
     #[tokio::test]
@@ -1553,6 +1817,7 @@ mod tests {
         session.session_kind = SamSessionKind::Primary {
             sub_sessions: HashMap::new(),
         };
+        session.stream_manager.remove_sub_session("test");
 
         let mut options = HashMap::new();
         options.insert("HOST".to_string(), "127.0.0.1".to_string());
@@ -1563,7 +1828,10 @@ mod tests {
 
         if let SamSessionKind::Primary { sub_sessions } = &session.session_kind {
             assert!(sub_sessions.contains_key("sub1"));
-            assert_eq!(sub_sessions.get("sub1"), Some(&SessionKind::Datagram));
+            assert_eq!(
+                sub_sessions.get("sub1").map(|config| config.kind),
+                Some(SessionKind::Datagram)
+            );
         }
     }
 
@@ -1573,6 +1841,7 @@ mod tests {
         session.session_kind = SamSessionKind::Primary {
             sub_sessions: HashMap::new(),
         };
+        session.stream_manager.remove_sub_session("test");
 
         // First subsession with default FROM_PORT (0)
         let mut options1 = HashMap::new();
@@ -1603,9 +1872,18 @@ mod tests {
         // Verify all subsessions were registered
         if let SamSessionKind::Primary { sub_sessions } = &session.session_kind {
             assert_eq!(sub_sessions.len(), 3);
-            assert_eq!(sub_sessions.get("sub1"), Some(&SessionKind::Datagram));
-            assert_eq!(sub_sessions.get("sub2"), Some(&SessionKind::Datagram));
-            assert_eq!(sub_sessions.get("sub3"), Some(&SessionKind::Datagram));
+            assert_eq!(
+                sub_sessions.get("sub1").map(|config| config.kind),
+                Some(SessionKind::Datagram)
+            );
+            assert_eq!(
+                sub_sessions.get("sub2").map(|config| config.kind),
+                Some(SessionKind::Datagram)
+            );
+            assert_eq!(
+                sub_sessions.get("sub3").map(|config| config.kind),
+                Some(SessionKind::Datagram)
+            );
         }
 
         // Try to create subsession with duplicate FROM_PORT (should fail)
@@ -1615,7 +1893,7 @@ mod tests {
         options4.insert("FROM_PORT".to_string(), "9999".to_string());
 
         let result = session.on_create_sub_session("sub4".into(), SessionKind::Datagram, options4);
-        assert!(String::from_utf8_lossy(&result).contains("invalid datagram configuration"));
+        assert!(String::from_utf8_lossy(&result).contains("duplicate listen protocol and port"));
 
         // Verify the failed attempt didn't affect existing mappings
         if let SamSessionKind::Primary { sub_sessions } = &session.session_kind {
@@ -1629,6 +1907,7 @@ mod tests {
         session.session_kind = SamSessionKind::Primary {
             sub_sessions: HashMap::new(),
         };
+        session.stream_manager.remove_sub_session("test");
 
         // Create first subsession with PORT 1234
         let mut options1 = HashMap::new();
@@ -1646,12 +1925,15 @@ mod tests {
         options2.insert("FROM_PORT".to_string(), "5555".to_string());
 
         let result = session.on_create_sub_session("sub2".into(), SessionKind::Datagram, options2);
-        assert!(String::from_utf8_lossy(&result).contains("invalid datagram configuration"));
+        assert!(String::from_utf8_lossy(&result).contains("duplicate listen protocol and port"));
 
         // Verify only the first subsession was registered
         if let SamSessionKind::Primary { sub_sessions } = &session.session_kind {
             assert_eq!(sub_sessions.len(), 1);
-            assert_eq!(sub_sessions.get("sub1"), Some(&SessionKind::Datagram));
+            assert_eq!(
+                sub_sessions.get("sub1").map(|config| config.kind),
+                Some(SessionKind::Datagram)
+            );
         }
     }
 
@@ -1661,6 +1943,7 @@ mod tests {
         session.session_kind = SamSessionKind::Primary {
             sub_sessions: HashMap::new(),
         };
+        session.stream_manager.remove_sub_session("test");
 
         let result =
             session.on_create_sub_session("sub1".into(), SessionKind::Stream, HashMap::new());

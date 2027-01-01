@@ -44,7 +44,7 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use core::{fmt, marker::PhantomData};
+use core::{fmt, marker::PhantomData, net::IpAddr};
 
 /// Logging target for the file.
 const LOG_TARGET: &str = "emissary::sam::parser";
@@ -96,8 +96,210 @@ pub enum SessionKind {
     Primary,
 }
 
+/// Validated transport options for a SAM session or sub-session.
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub struct SessionConfig {
+    /// Session style.
+    pub kind: SessionKind,
+
+    /// Default I2CP source port for outbound traffic.
+    pub from_port: u16,
+
+    /// Default I2CP destination port for outbound traffic.
+    pub to_port: u16,
+
+    /// Default I2CP protocol number for outbound raw traffic, or the fixed style protocol.
+    pub protocol: u8,
+
+    /// Local I2CP port used for inbound traffic. `0` is a wildcard.
+    pub listen_port: u16,
+
+    /// Local I2CP protocol used for inbound raw traffic. `0` is a wildcard.
+    pub listen_protocol: u8,
+
+    /// Whether forwarded raw datagrams include a protocol/port header.
+    pub header: bool,
+
+    /// Client UDP port used for forwarded datagrams, if applicable.
+    pub udp_port: Option<u16>,
+}
+
+impl SessionConfig {
+    /// Parse and validate session transport options.
+    pub fn from_options(
+        kind: SessionKind,
+        options: &HashMap<String, String>,
+        sub_session: bool,
+    ) -> Result<Self, ()> {
+        let parse_u16 = |key: &str| -> Result<Option<u16>, ()> {
+            options.get(key).map(|value| value.parse::<u16>().map_err(|_| ())).transpose()
+        };
+        let parse_u8 = |key: &str| -> Result<Option<u8>, ()> {
+            options.get(key).map(|value| value.parse::<u8>().map_err(|_| ())).transpose()
+        };
+        let parse_bool = |key: &str| -> Result<Option<bool>, ()> {
+            options.get(key).map(|value| value.parse::<bool>().map_err(|_| ())).transpose()
+        };
+
+        let from_port = parse_u16("FROM_PORT")?.unwrap_or(0);
+        let to_port = parse_u16("TO_PORT")?.unwrap_or(0);
+
+        if let Some(host) = options.get("HOST") {
+            let valid = host.eq_ignore_ascii_case("localhost")
+                || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+
+            if !valid {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    %host,
+                    "datagram forwarding target must be a loopback address",
+                );
+                return Err(());
+            }
+        }
+
+        let udp_port = parse_u16("PORT")?;
+
+        match kind {
+            SessionKind::Stream => {
+                if options.contains_key("PORT")
+                    || options.contains_key("HOST")
+                    || options.contains_key("PROTOCOL")
+                    || options.contains_key("LISTEN_PROTOCOL")
+                    || options.contains_key("HEADER")
+                {
+                    tracing::warn!(
+                        target: LOG_TARGET,
+                        "STREAM session has invalid transport options",
+                    );
+                    return Err(());
+                }
+
+                let listen_port = parse_u16("LISTEN_PORT")?.unwrap_or(from_port);
+
+                if sub_session && listen_port != 0 && listen_port != from_port {
+                    tracing::warn!(
+                        target: LOG_TARGET,
+                        ?listen_port,
+                        ?from_port,
+                        "STREAM LISTEN_PORT must be 0 or FROM_PORT",
+                    );
+                    return Err(());
+                }
+
+                Ok(Self {
+                    kind,
+                    from_port,
+                    to_port,
+                    protocol: crate::protocol::Protocol::Streaming.as_u8(),
+                    listen_port,
+                    listen_protocol: crate::protocol::Protocol::Streaming.as_u8(),
+                    header: false,
+                    udp_port: None,
+                })
+            }
+            SessionKind::Datagram | SessionKind::Datagram2 => {
+                if udp_port.is_none() {
+                    tracing::warn!(
+                        target: LOG_TARGET,
+                        "datagram session requires PORT",
+                    );
+                    return Err(());
+                }
+
+                if options.contains_key("PROTOCOL")
+                    || options.contains_key("LISTEN_PROTOCOL")
+                    || options.contains_key("HEADER")
+                {
+                    tracing::warn!(
+                        target: LOG_TARGET,
+                        "datagram session has invalid transport options",
+                    );
+                    return Err(());
+                }
+
+                let protocol = if kind == SessionKind::Datagram {
+                    crate::protocol::Protocol::Datagram.as_u8()
+                } else {
+                    crate::protocol::Protocol::Datagram2.as_u8()
+                };
+                let listen_port = if sub_session {
+                    parse_u16("LISTEN_PORT")?.unwrap_or(from_port)
+                } else {
+                    0
+                };
+
+                Ok(Self {
+                    kind,
+                    from_port,
+                    to_port,
+                    protocol,
+                    listen_port,
+                    listen_protocol: protocol,
+                    header: false,
+                    udp_port,
+                })
+            }
+            SessionKind::Anonymous => {
+                if udp_port.is_none() {
+                    tracing::warn!(
+                        target: LOG_TARGET,
+                        "RAW session requires PORT",
+                    );
+                    return Err(());
+                }
+
+                let protocol = parse_u8("PROTOCOL")?.unwrap_or(18);
+
+                if matches!(protocol, 6 | 17 | 19 | 20) {
+                    tracing::warn!(
+                        target: LOG_TARGET,
+                        ?protocol,
+                        "reserved RAW outbound protocol",
+                    );
+                    return Err(());
+                }
+
+                let listen_protocol = if sub_session {
+                    parse_u8("LISTEN_PROTOCOL")?.unwrap_or(protocol)
+                } else {
+                    0
+                };
+
+                if matches!(listen_protocol, 6 | 17 | 19 | 20) {
+                    tracing::warn!(
+                        target: LOG_TARGET,
+                        ?listen_protocol,
+                        "reserved RAW listen protocol",
+                    );
+                    return Err(());
+                }
+
+                let listen_port = if sub_session {
+                    parse_u16("LISTEN_PORT")?.unwrap_or(from_port)
+                } else {
+                    0
+                };
+                let header = parse_bool("HEADER")?.unwrap_or(false);
+
+                Ok(Self {
+                    kind,
+                    from_port,
+                    to_port,
+                    protocol,
+                    listen_port,
+                    listen_protocol,
+                    header,
+                    udp_port,
+                })
+            }
+            SessionKind::Primary => Err(()),
+        }
+    }
+}
+
 /// Supported SAM versions.
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
 pub enum SamVersion {
     /// v3.1
     V31,
@@ -109,16 +311,101 @@ pub enum SamVersion {
     V33,
 }
 
-impl TryFrom<&str> for SamVersion {
-    type Error = ();
+impl SamVersion {
+    /// Supported versions in descending order.
+    const SUPPORTED: [SamVersion; 3] = [SamVersion::V33, SamVersion::V32, SamVersion::V31];
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    /// Major and minor components of the version.
+    fn components(self) -> [u64; 2] {
+        match self {
+            Self::V31 => [3, 1],
+            Self::V32 => [3, 2],
+            Self::V33 => [3, 3],
+        }
+    }
+
+    /// Negotiate the highest supported version within the requested bounds.
+    ///
+    /// `min` and `max` are optional version strings from the `HELLO` command. A version string
+    /// consists of one or more dot-separated numeric components and follows the same ordering as
+    /// Java I2P's `VersionComparator` (e.g. `3` is lower than `3.0` and `3.0` is lower than `3.1`).
+    /// Missing bounds are unbounded, while unparseable bounds result in no matching version.
+    ///
+    /// `server_max` is the highest version the server is currently willing to advertise.
+    pub fn negotiate(
+        min: Option<&str>,
+        max: Option<&str>,
+        server_max: SamVersion,
+    ) -> Option<SamVersion> {
+        let min = match min {
+            Some(min) => Some(VersionBound::parse(min)?),
+            None => None,
+        };
+        let max = match max {
+            Some(max) => Some(VersionBound::parse(max)?),
+            None => None,
+        };
+
+        Self::SUPPORTED
+            .into_iter()
+            .filter(|version| *version <= server_max)
+            .find(|version| {
+                min.as_ref().is_none_or(|min| min.le(*version))
+                    && max.as_ref().is_none_or(|max| max.ge(*version))
+            })
+    }
+}
+
+impl core::str::FromStr for SamVersion {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "3.1" => Ok(SamVersion::V31),
             "3.2" => Ok(SamVersion::V32),
             "3.3" => Ok(SamVersion::V33),
             _ => Err(()),
         }
+    }
+}
+
+/// Parsed version bound with Java I2P compatible component ordering.
+#[derive(Debug, PartialEq, Eq, Clone)]
+struct VersionBound {
+    /// Numeric version components.
+    components: Vec<u64>,
+}
+
+impl VersionBound {
+    /// Parse a version string into numeric components.
+    fn parse(value: &str) -> Option<Self> {
+        let components = value
+            .split('.')
+            .map(|component| {
+                if component.is_empty() {
+                    return None;
+                }
+
+                component.parse::<u64>().ok()
+            })
+            .collect::<Option<Vec<_>>>()?;
+
+        (!components.is_empty()).then_some(Self { components })
+    }
+
+    /// Compare this bound against a supported SAM version.
+    fn cmp_version(&self, version: SamVersion) -> core::cmp::Ordering {
+        self.components.iter().copied().cmp(version.components().iter().copied())
+    }
+
+    /// Is this bound less than or equal to `version`?
+    fn le(&self, version: SamVersion) -> bool {
+        self.cmp_version(version).is_le()
+    }
+
+    /// Is this bound greater than or equal to `version`?
+    fn ge(&self, version: SamVersion) -> bool {
+        self.cmp_version(version).is_ge()
     }
 }
 
@@ -220,10 +507,10 @@ pub enum SamCommand {
     /// `HELLO VERSION` message.
     Hello {
         /// Minimum supported version, if specified.
-        min: Option<SamVersion>,
+        min: Option<String>,
 
         /// Maximum supported version, if specified.
-        max: Option<SamVersion>,
+        max: Option<String>,
     },
 
     /// `SESSION CREATE` message.
@@ -251,6 +538,12 @@ pub enum SamCommand {
 
         /// Session options.
         options: HashMap<String, String>,
+    },
+
+    /// `SESSION REMOVE` message.
+    RemoveSubSession {
+        /// Session ID.
+        session_id: String,
     },
 
     /// `STREAM CONNECT` message.
@@ -310,12 +603,18 @@ impl fmt::Display for SamCommand {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Hello { min, max } => write!(f, "SamCommand::Hello({min:?}, {max:?})"),
-            Self::CreateSession { session_id, .. } =>
-                write!(f, "SamCommand::CreateSession({session_id})"),
-            Self::CreateSubSession { session_id, .. } =>
-                write!(f, "SamCommand::CreateSubSession({session_id})"),
-            Self::Connect { session_id, .. } =>
-                write!(f, "SamCommand::StreamConnect({session_id})"),
+            Self::CreateSession { session_id, .. } => {
+                write!(f, "SamCommand::CreateSession({session_id})")
+            }
+            Self::CreateSubSession { session_id, .. } => {
+                write!(f, "SamCommand::CreateSubSession({session_id})")
+            }
+            Self::RemoveSubSession { session_id } => {
+                write!(f, "SamCommand::RemoveSubSession({session_id})")
+            }
+            Self::Connect { session_id, .. } => {
+                write!(f, "SamCommand::StreamConnect({session_id})")
+            }
             Self::Accept { session_id, .. } => write!(f, "SamCommand::StreamAccept({session_id})"),
             Self::Forward { session_id, .. } => write!(f, "SamCommand::Forward({session_id})"),
             Self::NamingLookup { name } => write!(f, "SamCommand::NamingLookup({name})"),
@@ -333,14 +632,8 @@ impl<'a, R: Runtime> TryFrom<ParsedCommand<'a, R>> for SamCommand {
     fn try_from(mut parsed_cmd: ParsedCommand<'a, R>) -> Result<Self, Self::Error> {
         match (parsed_cmd.command, parsed_cmd.subcommand) {
             ("HELLO", Some("VERSION")) => Ok(Self::Hello {
-                min: parsed_cmd
-                    .key_value_pairs
-                    .get("MIN")
-                    .and_then(|value| SamVersion::try_from(*value).ok()),
-                max: parsed_cmd
-                    .key_value_pairs
-                    .get("MAX")
-                    .and_then(|value| SamVersion::try_from(*value).ok()),
+                min: parsed_cmd.key_value_pairs.get("MIN").map(|value| (*value).to_string()),
+                max: parsed_cmd.key_value_pairs.get("MAX").map(|value| (*value).to_string()),
             }),
             ("SESSION", Some("CREATE")) => {
                 // checking that the options have valid values
@@ -424,6 +717,27 @@ impl<'a, R: Runtime> TryFrom<ParsedCommand<'a, R>> for SamCommand {
                     }
                 };
 
+                if session_kind == SessionKind::Primary {
+                    const FORBIDDEN: [&str; 8] = [
+                        "PORT",
+                        "HOST",
+                        "FROM_PORT",
+                        "TO_PORT",
+                        "PROTOCOL",
+                        "LISTEN_PORT",
+                        "LISTEN_PROTOCOL",
+                        "HEADER",
+                    ];
+
+                    if FORBIDDEN.iter().any(|key| parsed_cmd.key_value_pairs.contains_key(key)) {
+                        tracing::warn!(
+                            target: LOG_TARGET,
+                            "PRIMARY session has invalid transport options",
+                        );
+                        return Err(());
+                    }
+                }
+
                 let destination = match parsed_cmd.key_value_pairs.remove("DESTINATION") {
                     Some("TRANSIENT") => {
                         let signing_key = SigningPrivateKey::random(R::rng());
@@ -501,6 +815,10 @@ impl<'a, R: Runtime> TryFrom<ParsedCommand<'a, R>> for SamCommand {
                     .into_iter()
                     .map(|(key, value)| (key.to_string(), value.to_string()))
                     .collect::<HashMap<_, _>>();
+
+                if session_kind != SessionKind::Primary {
+                    SessionConfig::from_options(session_kind, &options, false)?;
+                }
 
                 let Some(encryption_type) = options.get("i2cp.leaseSetEncType") else {
                     options.insert("i2cp.leaseSetEncType".to_string(), "6,4".to_string());
@@ -642,15 +960,48 @@ impl<'a, R: Runtime> TryFrom<ParsedCommand<'a, R>> for SamCommand {
                     }
                 };
 
+                if parsed_cmd.key_value_pairs.contains_key("DESTINATION") {
+                    tracing::warn!(
+                        target: LOG_TARGET,
+                        "SESSION ADD may not contain DESTINATION",
+                    );
+                    return Err(());
+                }
+
+                let options = parsed_cmd
+                    .key_value_pairs
+                    .into_iter()
+                    .map(|(key, value)| (key.to_string(), value.to_string()))
+                    .collect::<HashMap<_, _>>();
+                SessionConfig::from_options(session_kind, &options, true)?;
+
                 Ok(SamCommand::CreateSubSession {
                     session_id,
                     session_kind,
-                    options: parsed_cmd
-                        .key_value_pairs
-                        .into_iter()
-                        .map(|(key, value)| (key.to_string(), value.to_string()))
-                        .collect(),
+                    options,
                 })
+            }
+            ("SESSION", Some("REMOVE")) => {
+                let session_id = parsed_cmd
+                    .key_value_pairs
+                    .remove("ID")
+                    .ok_or_else(|| {
+                        tracing::warn!(
+                            target: LOG_TARGET,
+                            "session id missing from `SESSION REMOVE`",
+                        );
+                    })?
+                    .to_string();
+
+                if !parsed_cmd.key_value_pairs.is_empty() {
+                    tracing::warn!(
+                        target: LOG_TARGET,
+                        "SESSION REMOVE may not contain other options",
+                    );
+                    return Err(());
+                }
+
+                Ok(SamCommand::RemoveSubSession { session_id })
             }
             ("STREAM", Some("CONNECT")) => {
                 let session_id = parsed_cmd.key_value_pairs.get("ID").ok_or_else(|| {
@@ -843,6 +1194,7 @@ impl SamCommand {
                 tag("VERSION"),
                 tag("CREATE"),
                 tag("ADD"),
+                tag("REMOVE"),
                 tag("CONNECT"),
                 tag("ACCEPT"),
                 tag("FORWARD"),
@@ -993,9 +1345,12 @@ mod tests {
         // min and max are the same
         match SamCommand::parse::<MockRuntime>("HELLO VERSION MIN=3.3 MAX=3.3") {
             Some(SamCommand::Hello {
-                min: Some(SamVersion::V33),
-                max: Some(SamVersion::V33),
-            }) => {}
+                min: Some(min),
+                max: Some(max),
+            }) => {
+                assert_eq!(min.as_str(), "3.3");
+                assert_eq!(max.as_str(), "3.3");
+            }
             response => panic!("invalid response: {response:?}"),
         }
 
@@ -1008,8 +1363,57 @@ mod tests {
             response => panic!("invalid response: {response:?}"),
         }
 
+        // malformed version bounds are preserved so negotiation can reject them
+        match SamCommand::parse::<MockRuntime>("HELLO VERSION MIN=invalid MAX=3.3") {
+            Some(SamCommand::Hello {
+                min: Some(min),
+                max: Some(max),
+            }) => {
+                assert_eq!(min.as_str(), "invalid");
+                assert_eq!(max.as_str(), "3.3");
+            }
+            response => panic!("invalid response: {response:?}"),
+        }
+
         // invalid subcommand
         assert!(SamCommand::parse::<MockRuntime>("HELLO REPLY").is_none());
+    }
+
+    #[test]
+    fn negotiate_hello_version() {
+        for (min, max, expected) in [
+            (None, None, Some(SamVersion::V32)),
+            (None, Some("3.3"), Some(SamVersion::V32)),
+            (Some("3.1"), None, Some(SamVersion::V32)),
+            (Some("3.2"), Some("3.2"), Some(SamVersion::V32)),
+            (Some("3.1"), Some("3.1"), Some(SamVersion::V31)),
+            (Some("3.3"), None, None),
+            (Some("3.3"), Some("3.3"), None),
+            (None, Some("3.1"), Some(SamVersion::V31)),
+            (None, Some("3.2"), Some(SamVersion::V32)),
+            (Some("3"), Some("3"), None),
+            (Some("3"), Some("3.1"), Some(SamVersion::V31)),
+            (Some("3.0"), Some("3.1"), Some(SamVersion::V31)),
+            (Some("3.0"), Some("3.0"), None),
+            (Some("3.2"), Some("3.1"), None),
+            (Some("3.3"), Some("3.2"), None),
+            (Some("invalid"), None, None),
+            (None, Some("invalid"), None),
+            (Some("3.1.0"), Some("3.1.1"), None),
+            (Some("3.1.0"), Some("3.2"), Some(SamVersion::V32)),
+            (Some("3.2.0"), Some("3.2.1"), None),
+        ] {
+            assert_eq!(
+                SamVersion::negotiate(min, max, SamVersion::V32),
+                expected,
+                "min={min:?} max={max:?}",
+            );
+        }
+
+        assert_eq!(
+            SamVersion::negotiate(None, None, SamVersion::V33),
+            Some(SamVersion::V33)
+        );
     }
 
     #[test]
@@ -1120,8 +1524,9 @@ mod tests {
             };
 
             match SamCommand::try_from(invalid_cmd) {
-                Ok(_) =>
-                    panic!("Failed to reject the invalid inbound tunnel length {invalid_in_len:?}",),
+                Ok(_) => {
+                    panic!("Failed to reject the invalid inbound tunnel length {invalid_in_len:?}",)
+                }
                 Err(_) => {}
             }
         }

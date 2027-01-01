@@ -45,6 +45,9 @@ use core::{
 /// Logging target for the file.
 const LOG_TARGET: &str = "emissary::sam::pending::connection";
 
+/// Highest SAM version advertised by the server.
+const SUPPORTED_SAM_VERSION: SamVersion = SamVersion::V32;
+
 /// Keep-alive timeout.
 const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -255,17 +258,27 @@ impl<R: Runtime> Future for PendingSamConnection<R> {
                         );
                         return Poll::Ready(Err(Error::Connection(ConnectionError::SocketClosed)));
                     }
-                    Poll::Ready(Some(SamCommand::Hello { max, .. })) => {
-                        let version = match max {
-                            Some(SamVersion::V33) => {
-                                tracing::debug!(
-                                    target: LOG_TARGET,
-                                    "v3.3 not supported",
-                                );
-                                SamVersion::V32
-                            }
-                            Some(max) => max,
-                            None => SamVersion::V32,
+                    Poll::Ready(Some(SamCommand::Hello { min, max })) => {
+                        let Some(version) = SamVersion::negotiate(
+                            min.as_deref(),
+                            max.as_deref(),
+                            SUPPORTED_SAM_VERSION,
+                        ) else {
+                            tracing::debug!(
+                                target: LOG_TARGET,
+                                ?min,
+                                ?max,
+                                "failed to negotiate SAM version",
+                            );
+
+                            R::spawn(async move {
+                                let _ = socket
+                                    .send_message_blocking(
+                                        b"HELLO REPLY RESULT=NOVERSION\n".to_vec(),
+                                    )
+                                    .await;
+                            });
+                            return Poll::Ready(Err(Error::InvalidState));
                         };
 
                         tracing::debug!(
@@ -677,6 +690,90 @@ mod tests {
         reader.read_line(&mut response).await.unwrap();
 
         assert_eq!(response, "HELLO REPLY RESULT=OK VERSION=3.2\n");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn client_requests_version_3_3_is_capped() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (stream1, stream2) = tokio::join!(listener.accept(), MockTcpStream::connect(address));
+
+        let mut connection = PendingSamConnection::<MockRuntime>::new(stream2.unwrap());
+        let mut stream = stream1.unwrap().0;
+
+        stream.write_all(b"HELLO VERSION MAX=3.3\n").await.unwrap();
+
+        loop {
+            futures::future::poll_fn(|cx| match connection.poll_unpin(cx) {
+                Poll::Pending => Poll::Ready(()),
+                _ => panic!("invalid return value"),
+            })
+            .await;
+
+            match connection.state {
+                PendingConnectionState::Handshaked {
+                    version: SamVersion::V32,
+                    ..
+                } => break,
+                _ => {}
+            }
+
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+
+        let mut reader = BufReader::new(stream);
+        let mut response = String::new();
+        reader.read_line(&mut response).await.unwrap();
+
+        assert_eq!(response, "HELLO REPLY RESULT=OK VERSION=3.2\n");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn client_requests_unsupported_version() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (stream1, stream2) = tokio::join!(listener.accept(), MockTcpStream::connect(address));
+
+        let connection = PendingSamConnection::<MockRuntime>::new(stream2.unwrap());
+        let mut stream = stream1.unwrap().0;
+
+        stream.write_all(b"HELLO VERSION MIN=3.3 MAX=3.3\n").await.unwrap();
+
+        match tokio::time::timeout(Duration::from_secs(5), connection).await.unwrap() {
+            Err(Error::InvalidState) => {}
+            Ok(kind) => panic!("negotiated unsupported version: {kind:?}"),
+            Err(error) => panic!("invalid error: {error:?}"),
+        }
+
+        let mut reader = BufReader::new(stream);
+        let mut response = String::new();
+        reader.read_line(&mut response).await.unwrap();
+
+        assert_eq!(response, "HELLO REPLY RESULT=NOVERSION\n");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn client_requests_invalid_version() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (stream1, stream2) = tokio::join!(listener.accept(), MockTcpStream::connect(address));
+
+        let connection = PendingSamConnection::<MockRuntime>::new(stream2.unwrap());
+        let mut stream = stream1.unwrap().0;
+
+        stream.write_all(b"HELLO VERSION MIN=invalid MAX=3.3\n").await.unwrap();
+
+        match tokio::time::timeout(Duration::from_secs(5), connection).await.unwrap() {
+            Err(Error::InvalidState) => {}
+            Ok(kind) => panic!("negotiated invalid version: {kind:?}"),
+            Err(error) => panic!("invalid error: {error:?}"),
+        }
+
+        let mut reader = BufReader::new(stream);
+        let mut response = String::new();
+        reader.read_line(&mut response).await.unwrap();
+
+        assert_eq!(response, "HELLO REPLY RESULT=NOVERSION\n");
     }
 
     #[tokio::test(start_paused = true)]
