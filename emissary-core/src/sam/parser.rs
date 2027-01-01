@@ -223,7 +223,11 @@ impl SessionConfig {
                 } else {
                     crate::protocol::Protocol::Datagram2.as_u8()
                 };
-                let listen_port = parse_u16("LISTEN_PORT")?.unwrap_or(from_port);
+                let listen_port = if sub_session {
+                    parse_u16("LISTEN_PORT")?.unwrap_or(from_port)
+                } else {
+                    0
+                };
 
                 Ok(Self {
                     kind,
